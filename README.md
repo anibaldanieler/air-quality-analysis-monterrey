@@ -44,13 +44,14 @@ This project uses hourly measurements from the Sistema Integral de Monitoreo Amb
 The raw data is publicly available by the Instituto Nacional de Ecología y Cambio Climatico (INECC) at https://sinaica.inecc.gob.mx/. Because of its size, raw data files are not included in this repository. To reproduce the analyses, download the data from INECC and place it in a data/ directory as described below. The data from 2025 of a station is included as a sample, the file is included in data/sample/ for reference.
 
 ## Project Structure
+```
 air-quality-analysis-monterrey/
 ├── README.md
 ├── requirements.txt
 ├── station.py 
 ├── data/
 │   └── sample/
-
+```
 ## Installation
 git clone https://github.com/anibaldanieler/air-quality-analysis-monterrey.git
 cd air-quality-analysis-monterrey
