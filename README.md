@@ -39,9 +39,9 @@ This project analyzes a decade of hourly meteorological and air-pollutant measur
 * A web application delivering live, hourly-updating air-quality and pollutant insights for the Monterrey metropolitan area
 
 ## Data
-This project uses hourly measurements from the Sistema Integral de Monitoreo Ambiental (SIMA) air-quality monitoring network in the metropolitan area of Monterrey, Nuevo León, Mexico. The dataset spans from 2014 up until the present; however, meteorological variables and several pollutant concentrations started to be reported in August 15, 2016, so the data starts then. Overall, the data includes meteorological variables (temperature, relative humidity, barometric pressure, solar radiation, precipitation, wind speed and direction) and pollutant concentrations (PM₁₀, PM₂.₅, O₃, NO, NO₂, NOₓ, CO, and SO₂).
+This project uses hourly measurements from the Instituto Nacional de Ecología y Cambio Climático (INEEC) air-quality monitoring network in the metropolitan area of Monterrey, Nuevo León, Mexico. The dataset spans from 2014 up until the present; however, meteorological variables and several pollutant concentrations started to be reported in August 15, 2016, so the data starts then. Overall, the data includes meteorological variables (temperature, relative humidity, barometric pressure, solar radiation, precipitation, wind speed and direction) and pollutant concentrations (PM₁₀, PM₂.₅, O₃, NO, NO₂, NOₓ, CO, and SO₂).
 
-The raw data is publicly available by the Instituto Nacional de Ecología y Cambio Climatico (INECC) at https://sinaica.inecc.gob.mx/. Because of its size, raw data files are not included in this repository. To reproduce the analyses, download the data from INECC and place it in a data/ directory as described below. The data from 2025 of a station is included as a sample, the file is included in data/sample/ for reference.
+The raw data is publicly available by the Instituto Nacional de Ecología y Cambio Climático (INECC) at https://sinaica.inecc.gob.mx/. Because of its size, raw data files are not included in this repository. To reproduce the analyses, download the data from INECC and place it in a data/ directory as described below. The data from 2025 of a station is included as a sample, the file is included in data/sample/ for reference.
 
 ## Project Structure
 ```
@@ -63,7 +63,7 @@ from station import Station
 
 # Construct a station — cleaning runs automatically on load
 station = Station(
-    csv_path="data/[your_file].csv",
+    csv_path="data/SINAICA_estacion_148_2025.csv",
     station_number=148,
     lat=25.67,
     lon=-100.41,
