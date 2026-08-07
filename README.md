@@ -106,3 +106,6 @@ Source: INECC/SINAICA — https://sinaica.inecc.gob.mx
 
 The data has been processed, cleaned, and reformatted for analysis in
 this project. Raw data is not redistributed in this repository.
+
+INECC/SINAICA and SIMA/Nuevo León are the original data producers and
+bear no responsibility for the analysis or interpretation presented here.
