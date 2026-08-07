@@ -89,10 +89,20 @@ The Monterrey metropolitan area sits in a basin ringed by the Sierra Madre Orien
 
 ## License
 
-**Code:** Released under the MIT License — see [LICENSE](LICENSE) for details.
+### Code
+The code in this repository is licensed under the MIT License. See [LICENSE](LICENSE) for details.
 
-**Data:** Air-quality and meteorological data provided by the Instituto Nacional
-de Ecología y Cambio Climático (INECC) via SINAICA, licensed under
-[CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/). The data in this
-repository has been cleaned and modified from the original source. This project
-is not affiliated with or endorsed by INECC or SINAICA.
+### Data
+The air-quality and meteorological data is published by INECC/SINAICA
+(Sistema Nacional de Información de la Calidad del Aire) under the
+Creative Commons Attribution 4.0 International License (CC BY 4.0):
+https://creativecommons.org/licenses/by/4.0/
+
+The measurements originate from monitoring stations operated by SIMA
+(Sistema Integral de Monitoreo Ambiental) of the Nuevo León state
+government, aggregated and published nationally through SINAICA.
+
+Source: INECC/SINAICA — https://sinaica.inecc.gob.mx
+
+The data has been processed, cleaned, and reformatted for analysis in
+this project. Raw data is not redistributed in this repository.
