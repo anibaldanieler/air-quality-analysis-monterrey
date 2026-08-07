@@ -1,2 +1,97 @@
 # air-quality-analysis-monterrey
 A Python pipeline and analysis toolkit for air-quality and meteorological data from Monterrey, Mexico's environmental monitoring network.
+
+## Introduction
+This project analyzes a decade of hourly meteorological and air-pollutant measurements from the metropolitan area of Monterrey, Mexico—where I live—sourced from the public SINAICA monitoring network. It provides a reproducible pipeline for cleaning real-world sensor data — handling missing records, sensor faults, unit inconsistencies, and physically implausible values — along with a growing suite of statistical analyses of daily, seasonal, and directional patterns in air quality. The long-term goal is a web application that surfaces pollutant trends and helps identify pollution sources across the region.
+
+## Features
+* Robust data-cleaning pipeline — ingests raw hourly sensor data and handles the failure modes of real-world public datasets: missing records, out-of-range and physically impossible values, sensor sentinel codes, and unit inconsistencies across the collection period.
+
+* Solar-geometry-based anomaly detection — uses astronomical sun-position calculations (via pvlib) to identify and correct implausible daytime zero-readings in solar radiation, accounting for the station's mountainous surroundings.
+
+* Automated data-quality auditing — classifies each variable's missingness (station-wide outages vs. sensor-specific faults), measures outage duration and severity, and reports data completeness so downstream analyses rest on a known foundation.
+
+* Flexible statistical profiling — computes hourly, weekly, and seasonal statistical summaries (mean, median, spread, and distribution shape) through a single parameterized interface, with correct circular-statistics handling for wind direction.
+
+* Wind rose analysis — bins wind observations by direction and speed to characterize prevailing wind patterns, laying groundwork for pollutant-source identification.
+
+* Currently working on a correlation analysis with statistical rigor — quantifies relationships between pollutants and meteorological variables using rank-based correlation, with significance testing adjusted for the autocorrelation inherent in time-series data.
+
+* Object-oriented, extensible design — encapsulates each monitoring station as a self-contained object, architected to scale toward multi-station spatial analysis.
+
+## Roadmap
+### In Progress
+* Correlation analysis with autocorrelation-corrected significance testing (parametric effective-sample-size approach, with a block-bootstrap validation method to follow)
+* Migration of all analyses into the unified Station class interface
+
+### Near-Term
+* Exceedance analysis against Mexican air-quality standards (NOM) — frequency, timing, and duration of pollution episodes
+* Pollutant concentration wind roses (direction-resolved concentrations) as a precursor to source identification
+* Time-series decomposition of seasonal and long-term trends across the full multi-year record
+
+### Mid-Term
+* Multi-station support: a City layer that holds multiple stations and reasons across them
+* Spatial imputation of missing values using data from neighboring stations
+* Pollutant forecasting (gradient-boosting and sequence models) for hourly concentration prediction
+
+### Long-Term
+* Source and sink mapping — triangulating pollutant origins using inter-station concentrations, wind fields, and terrain
+* A web application delivering live, hourly-updating air-quality and pollutant insights for the Monterrey metropolitan area
+
+## Data
+This project uses hourly measurements from the Sistema Integral de Monitoreo Ambiental (SIMA) air-quality monitoring network in the metropolitan area of Monterrey, Nuevo León, Mexico. The dataset spans from 2014 up until the present; however, meteorological variables and several pollutant concentrations started to be reported in August 15, 2016, so the data starts then. Overall, the data includes meteorological variables (temperature, relative humidity, barometric pressure, solar radiation, precipitation, wind speed and direction) and pollutant concentrations (PM₁₀, PM₂.₅, O₃, NO, NO₂, NOₓ, CO, and SO₂).
+
+The raw data is publicly available by the Instituto Nacional de Ecología y Cambio Climatico (INECC) at https://sinaica.inecc.gob.mx/. Because of its size, raw data files are not included in this repository. To reproduce the analyses, download the data from INECC and place it in a data/ directory as described below. The data from 2025 of a station is included as a sample, the file is included in data/sample/ for reference.
+
+## Project Structure
+air-quality-analysis-monterrey/
+├── README.md
+├── requirements.txt
+├── station.py 
+├── data/
+│   └── sample/
+
+## Installation
+git clone https://github.com/anibaldanieler/air-quality-analysis-monterrey.git
+cd air-quality-analysis-monterrey
+pip install -r requirements.txt
+
+## Usage
+```python
+from station import Station
+
+# Construct a station — cleaning runs automatically on load
+station = Station(
+    csv_path="data/[your_file].csv",
+    station_number=148,
+    lat=25.67,
+    lon=-100.41,
+    alt=636,
+)
+
+# Hourly (diurnal) statistical profile of every variable
+diurnal = station.profile("time")
+
+# Seasonal profile, or a combined grouping
+seasonal = station.profile("season")
+diurnal_by_season = station.profile(["season", "time"])
+
+# Wind rose (frequency by direction and speed)
+rose = station.wind_rose(sectors=16, speed_bands=4)
+
+# Circular statistics for wind direction
+direction = station.circular_direction("time")
+```
+
+## Background
+The Monterrey metropolitan area sits in a basin ringed by the Sierra Madre Oriental, a setting that traps pollutants under thermal inversions and gives its air quality a strong dependence on terrain and wind. This project began as a way to apply data science and machine learning to environmental monitoring in my hometown, turning a large, messy public dataset into reliable, interpretable insights about local air quality.
+
+## License
+
+**Code:** Released under the MIT License — see [LICENSE](LICENSE) for details.
+
+**Data:** Air-quality and meteorological data provided by the Instituto Nacional
+de Ecología y Cambio Climático (INECC) via SINAICA, licensed under
+[CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/). The data in this
+repository has been cleaned and modified from the original source. This project
+is not affiliated with or endorsed by INECC or SINAICA.
