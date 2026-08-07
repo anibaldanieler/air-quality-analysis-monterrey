@@ -501,26 +501,3 @@ class Station:
 
 
     # ————————————————————————— ANALYSIS METHODS FINISH HERE ————————————————————————————————————————
-
-
-
-
-
-San_Pedro = Station(
-    csv_path="SINAICA_Historico/San_Pedro_(148)/SINAICA_estacion_148_2025.csv",
-    station_number=148,
-    lat=25.67,
-    lon=-100.41,
-    alt=636,
-)
-
-# pd.set_option('display.max_columns', None)
-# print(San_Pedro.wind_rose())
-
-LINEAR_METEOROLOGICAL_COLUMNS = ['temperatura', 'humedad_relativa', 'presion_barometrica',
-                                 'radiacion_solar', 'precipitacion_pluvial', 'velocidad_viento']
-
-POLLUTANT_COLUMNS = ['particulas_PM10', 'particulas_PM25', 'ozono', 'oxido_nitrico', 'dioxido_nitrogeno',
-                     'monoxido_carbono', 'dioxido_azufre', 'oxidos_nitrogeno']
-
-San_Pedro.correlation(cols_a=LINEAR_METEOROLOGICAL_COLUMNS, cols_b=POLLUTANT_COLUMNS)
