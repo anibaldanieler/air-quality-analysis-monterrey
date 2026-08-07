@@ -1,7 +1,8 @@
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-from scipy.stats import t
+import scipy as sp
+from collections import namedtuple
 import pvlib
 
 class Station:
@@ -422,7 +423,11 @@ class Station:
         fig.show()
 
 
-    def correlation(self, cols_a=LINEAR_METEOROLOGICAL_COLUMNS, cols_b=LINEAR_METEOROLOGICAL_COLUMNS, method='spearman', alpha=0.05):
+    # This method computes the correlation coefficients and approximates their significance using
+    # the lag-1 autocorrelation approximation to get the effective sampel size. It then returns
+    # the correlation coefficients, raw-pvalues, adjusted p-values, and a significance Mask.
+    # This is a Tier 1 approximation of the correlation coefficients.
+    def tier_1_correlation(self, cols_a=LINEAR_METEOROLOGICAL_COLUMNS, cols_b=LINEAR_METEOROLOGICAL_COLUMNS, method='spearman', alpha=0.05):
 
         # 0. Validate/lowercase the column arguments like profile does
         cols_a = self.validate_lower(cols_a)
@@ -459,12 +464,19 @@ class Station:
         # 3. For each pair, compute N_eff = N * (1 - r1a*r1b) / (1 + r1a*r1b)
         #       where N is that pair's number of complete observations
         #       -> guard: N_eff should not exceed N, and floor it at something small (>2)
-        for column_a in cols_a:
-            for column_b in cols_b:
+        raw_p_value_df = pd.DataFrame(index=cols_a, columns=cols_b, dtype=float)
+
+        for i, column_a in enumerate(cols_a):
+            for j, column_b in enumerate(cols_b):
+
+                # Skip if the matrix is symmetric
+                if cols_a == cols_b and j <= i:
+                    continue
+
                 N = self.df[[column_a, column_b]].notna().all(axis=1).sum()
 
-                N_eff = (N * (1 - autocorr_df_a[column_a] * autocorr_df_b[column_b]) /
-                         (1 + autocorr_df_a[column_a] * autocorr_df_b[column_b]))
+                N_eff = (N * (1 - autocorr_df_a[column_a].iloc[0] * autocorr_df_b[column_b].iloc[0]) /
+                         (1 + autocorr_df_a[column_a].iloc[0] * autocorr_df_b[column_b].iloc[0]))
 
                 if N_eff > N:
                     N_eff = N
@@ -476,28 +488,72 @@ class Station:
         # 4. For each pair, compute the t-statistic:
         #       t = r * sqrt((N_eff - 2) / (1 - r^2))
         #       -> guard against r^2 == 1 (division by zero) and N_eff <= 2
-                r = r = corr_df.loc[column_a, column_b]
-                t_score = r * np.sqrt((N_eff - 2) / (1 - r ** 2))
+                r = corr_df.loc[column_a, column_b]
 
-        # 5. convert t to a two-sided p-value using t-distribution with (N_eff - 2) df
-                p = t.sf(np.abs(t_score), N_eff - 2) * 2
+                if np.isclose(abs(r), 1):
+                    p = 0.0
+                else:
+                    t_score = r * np.sqrt((N_eff - 2) / (1 - r ** 2))
 
-        # Work in Progress
+        # 5. Convert t to a two-sided p-value using t-distribution with (N_eff - 2) df
+                    p = sp.stats.t.sf(np.abs(t_score), N_eff - 2) * 2
+                raw_p_value_df.loc[column_a, column_b] = p
+                if cols_a == cols_b:
+                    raw_p_value_df.loc[column_b, column_a] = p
+
+        np.fill_diagonal(raw_p_value_df.values, 0.0)
+
         # ————————————————————————— Multiple-Comparison Correction —————————————————————————
-        # TODO: collect all p-values into a flat list (mind duplicates if the matrix
+        # 6. Collect all p-values into a flat list (mind duplicates if the matrix
         #       is symmetric — only correct each UNIQUE pair once, not both triangles
         #       and not the diagonal)
 
-        # TODO: apply Benjamini-Hochberg FDR correction across the unique p-values
-        #       -> get adjusted p-values (and/or a boolean "significant at alpha" mask)
+        if cols_a == cols_b:
+            mask = np.triu(np.ones(raw_p_value_df.shape, dtype=bool), k=1)
+            p_series = raw_p_value_df.where(mask).stack()
+        else:
+            p_series = raw_p_value_df.stack()
 
-        # TODO: map the corrected p-values back into matrix form aligned with coefficients
+        # 7. Apply Benjamini-Hochberg FDR correction across the unique p-values
+        #       -> get adjusted p-values (and/or a boolean "significant at alpha" mask)
+        adjusted_p_vals = sp.stats.false_discovery_control(ps=p_series.values, method='by')
+
+        # 8. Map the corrected p-values back into matrix form aligned with coefficients
+        # 8a. Create the dataframe for adjusted p-values
+        adjusted_p_df = pd.DataFrame(
+            np.nan,
+            index=cols_a,
+            columns=cols_b,
+            dtype=float
+        )
+
+        # 8b. Add the adjusted p-values to the new data frame
+        for (a, b), p_adj in zip(p_series.index, adjusted_p_vals):
+            # Handle symmetric case
+            if cols_a == cols_b:
+                adjusted_p_df.loc[a, b] = p_adj
+                adjusted_p_df.loc[b, a] = p_adj
+
+                # 8c. Fill the diagonals with 0.0 p-values
+                np.fill_diagonal(adjusted_p_df.values, 0.0)
+            else:
+                adjusted_p_df.loc[a, b] = p_adj
 
         # ————————————————————————————————————— Return —————————————————————————————————————
-        # TODO: return coefficients, raw p-values, corrected p-values (and/or significance mask)
+        # 9. Return coefficients, raw p-values, corrected p-values (and/or significance mask)
         #       -> a dict of aligned matrices, like the wind_rose bundle pattern
 
-        return corr_df
+        # 9a. Create a significance mask
+        significant = adjusted_p_df < alpha
+
+        # 9b. Return
+
+        return {
+            "Correlations": corr_df,
+            "Raw p-values": raw_p_value_df,
+            "Adjusted p-values": adjusted_p_df,
+            "Significance Mask": significant
+            }
 
 
     # ————————————————————————— ANALYSIS METHODS FINISH HERE ————————————————————————————————————————
