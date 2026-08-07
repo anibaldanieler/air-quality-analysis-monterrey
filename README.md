@@ -46,11 +46,13 @@ The raw data is publicly available by the Instituto Nacional de Ecología y Camb
 ## Project Structure
 ```
 air-quality-analysis-monterrey/
+├── data/
+│   ├── ATTRIBUTION.md
+│   └── SINAICA_estacion_148_2025.csv
+├── LICENSE
 ├── README.md
 ├── requirements.txt
-├── station.py 
-├── data/
-│   └── sample/
+└── station.py
 ```
 ## Installation
 git clone https://github.com/anibaldanieler/air-quality-analysis-monterrey.git
