@@ -107,13 +107,14 @@ class Station:
         # Ensure that the dataframe is sorted by datetime
         raw = raw.sort_values('datetime')
 
-        # Get the year for this dataset
-        year = raw['datetime'].dt.year.iloc[0]
+        # Get the first and last years for this dataset
+        first_year = raw['datetime'].dt.year.iloc[0]
+        last_year = raw['datetime'].dt.year.iloc[-1]
 
-        # Create a complete hourly range for the year
+        # Create a complete hourly range covering every year in the dataset
         full_hours = pd.date_range(
-            start=f'{year}-01-01 00:00:00',
-            end=f'{year}-12-31 23:00:00',
+            start=f'{first_year}-01-01 00:00:00',
+            end=f'{last_year}-12-31 23:00:00',
             freq='h'
         )
 
@@ -181,7 +182,14 @@ class Station:
 
         # PART 1: Adding the sun elevation values
 
-        times = pd.DatetimeIndex(self.df['datetime']).tz_localize('America/Monterrey')
+        # Mexico observed daylight saving time until 2022, so in those years one hour is
+        # skipped in spring (shifted forward here) and one is repeated in fall (taken here
+        # as standard time)
+        times = pd.DatetimeIndex(self.df['datetime']).tz_localize(
+            'America/Monterrey',
+            nonexistent='shift_forward',
+            ambiguous=np.zeros(len(self.df), dtype=bool),
+        )
         solpos = pvlib.solarposition.get_solarposition(
             times, latitude=self.lat, longitude=self.lon, altitude=self.alt,
         )
@@ -501,7 +509,9 @@ class Station:
                 if cols_a == cols_b:
                     raw_p_value_df.loc[column_b, column_a] = p
 
-        np.fill_diagonal(raw_p_value_df.values, 0.0)
+        # The diagonal only holds self-correlations when both variable lists are the same
+        if cols_a == cols_b:
+            np.fill_diagonal(raw_p_value_df.values, 0.0)
 
         # ————————————————————————— Multiple-Comparison Correction —————————————————————————
         # 6. Collect all p-values into a flat list (mind duplicates if the matrix
