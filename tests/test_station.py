@@ -243,5 +243,31 @@ class StationTest(unittest.TestCase):
             self.assertEqual(len(profile(['season', 'time'])), 4 * 24)
 
 
+    def test_spike_check_flags_without_changing_values(self):
+        spikes = self.station.spikes
+        pm25 = spikes[spikes['variable'] == 'particulas_PM25']
+        self.assertTrue({371.0, 643.0, 849.0, 223.0} <= set(pm25['value']))
+        df = self.station.df.set_index('datetime')
+        self.assertEqual(df.loc['2025-09-25 19:00:00', 'particulas_PM25'], 849.0)
+        self.assertTrue(df.loc['2025-09-25 19:00:00', 'is_spike'])
+        self.assertEqual(df['is_spike'].sum(), spikes['datetime'].nunique())
+
+    def test_stuck_check_flags_without_changing_values(self):
+        stuck = self.station.stuck_sensors
+        self.assertEqual(list(stuck['variable']), ['particulas_PM25'])
+        self.assertEqual(stuck['start'].item(), pd.Timestamp('2025-10-10 17:00'))
+        self.assertEqual(stuck['hours'].item(), 17)
+        self.assertEqual(self.station.df['is_stuck'].sum(), 17)
+        self.assertTrue((self.station.df.loc[self.station.df['is_stuck'], 'particulas_PM25'] == 23).all())
+
+    def test_checks_accept_an_empty_variable(self):
+        raw = self.raw.assign(ozono=np.nan)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'data.csv'
+            raw.to_csv(path, index=False)
+            station = make_station(path)
+        self.assertNotIn('ozono', set(station.spikes['variable']) | set(station.stuck_sensors['variable']))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -11,6 +11,8 @@ This project analyzes a decade of hourly meteorological and air-pollutant measur
 
 * Wind sensor check — detects dates when the wind direction sensor seems to have been turned or reinstalled, by comparing the typical direction at each hour of the day before and after each date. It flags the jumps in `station.wind_direction_jumps` and the `wind_direction_period` column. Correcting them with neighboring stations, terrain, and a wind model is pending.
 
+* Spike and stuck-sensor checks — flag values far outside the hours around them (`station.spikes`) and values repeated for too many hours (`station.stuck_sensors`). The values are kept, because real events such as dust storms can also look like spikes. Confirming stuck sensors with neighboring stations is pending.
+
 * Automated data-quality auditing — classifies each variable's missingness (station-wide outages vs. sensor-specific faults), measures outage duration and severity, and reports data completeness so downstream analyses rest on a known foundation.
 
 * Flexible statistical profiling — computes hourly, weekly, and seasonal statistical summaries (mean, median, spread, and distribution shape) through a single parameterized interface, with correct circular-statistics handling for wind direction.

@@ -37,6 +37,8 @@ class Station:
         self._solar_processing()
         self._wind_processing()
         self._wind_direction_check()
+        self._spike_check()
+        self._stuck_sensor_check()
 
     # ————————————————————————— HELPER METHODS BEGIN HERE ——————————————————————————————————————————
 
@@ -379,6 +381,118 @@ class Station:
         return
 
 
+    # This method flags sudden spikes: values far outside the hours around them
+    # Weather variables are checked for jumps up and down, pollutants only for jumps up
+    # It does not change the values, since dust storms, fires, and plumes can also look like spikes
+    # Solar radiation, precipitation, and wind direction are left out, they jump naturally
+    def _spike_check(self):
+        SPIKE_LIMIT = 3  # times the size of a large but normal peak
+        both_ways = ['temperatura', 'humedad_relativa', 'presion_barometrica', 'velocidad_viento']
+
+        spikes = []
+        for col in both_ways + self.POLLUTANT_COLUMNS:
+            values = self.df[col]
+
+            # Get the hours from 3 to 6 hours away on each side. The closest 2 hours are left out
+            # so that a spike of up to 3 hours is not compared with itself
+            around = pd.concat([values.shift(k) for k in range(-6, 7) if abs(k) > 2], axis=1)
+            enough = around.notna().sum(axis=1) >= 4
+
+            # Measure how far each value is above the highest (or below the lowest) of those hours
+            distances = [values - around.max(axis=1)]
+            if col in both_ways:
+                distances.append(around.min(axis=1) - values)
+
+            for distance in distances:
+                distance = distance.where(enough)
+
+                # Use the variable's own peaks to decide what a large but normal peak is
+                normal_peak = distance[distance > 0].quantile(0.95)
+                severity = distance / normal_peak
+
+                found = severity > SPIKE_LIMIT
+                spikes.append(pd.DataFrame({
+                    'datetime': self.df.loc[found, 'datetime'],
+                    'variable': col,
+                    'value': values[found],
+                    'severity': severity[found],
+                }))
+
+        # Save the list of spikes and create an is_spike column for the hours with at least one
+        self.spikes = pd.concat(spikes).sort_values(['datetime', 'variable'], ignore_index=True)
+        self.df['is_spike'] = self.df['datetime'].isin(self.spikes['datetime'])
+
+
+    # This method flags sensors that may be stuck: the same value repeated for too many hours
+    # Each variable gets its own limit, since some repeat naturally (e.g. barometric pressure)
+    # It does not change the values, but calls confirm_stuck_sensors if it finds something
+    # Important to note that a wind speed sensor stuck at its floor looks like calm wind instead
+    def _stuck_sensor_check(self):
+        MIN_HOURS = 6        # shorter runs are never flagged
+        MAX_EXPECTED = 0.001  # runs of this length expected by chance in the whole record
+
+        # Values that can repeat for many hours without a problem (night, dry days, saturated air)
+        natural_repeats = {'radiacion_solar': 0, 'precipitacion_pluvial': 0, 'humedad_relativa': 100}
+
+        stuck = []
+        self.df['is_stuck'] = False
+        for col in self.MEASUREMENT_COLUMNS:
+            values = self.df[col]
+            if col in natural_repeats:
+                values = values.mask(values == natural_repeats[col])
+
+            # Number the runs of equal values, a missing hour ends the run
+            repeated = values == values.shift()
+            run = (~repeated).cumsum()
+            hours = values.groupby(run).transform('count')
+
+            # Find the run length that should almost never happen, from how often this variable
+            # repeats its previous value
+            n = values.notna().sum()
+            if n == 0:
+                continue
+            p = np.clip(repeated.sum() / n, 0.001, 0.9)
+            limit = 1 + np.log(MAX_EXPECTED / (n * (1 - p))) / np.log(p)
+            limit = max(MIN_HOURS, int(np.ceil(limit)))
+
+            found = hours >= limit
+            self.df.loc[found, 'is_stuck'] = True
+            for _, rows in self.df[found].groupby(run[found]):
+                stuck.append({
+                    'variable': col,
+                    'start': rows['datetime'].iloc[0],
+                    'end': rows['datetime'].iloc[-1],
+                    'hours': len(rows),
+                    'value': rows[col].iloc[0],
+                    'limit': limit,
+                })
+
+        # Save the list of stuck sensors, warn the user, and ask the other stations to confirm
+        self.stuck_sensors = pd.DataFrame(
+            stuck, columns=['variable', 'start', 'end', 'hours', 'value', 'limit']
+        )
+        if len(stuck) > 0:
+            warnings.warn(f"Station {self.station_number}: {len(stuck)} possible stuck sensor(s), "
+                          f"see stuck_sensors. The values were not changed")
+            self.confirm_stuck_sensors()
+
+
+    # PENDING: this method is called when _stuck_sensor_check finds something, but it does not
+    # change anything yet. The future City layer will call it again with the surrounding stations
+    # (neighbors), since a single station cannot tell a stuck sensor from very steady air
+    def confirm_stuck_sensors(self, neighbors=None):
+
+        # TODO 1. For each run in stuck_sensors, get the same variable and hours from the neighbors
+        #       -> skip neighbors with missing data or with their own stuck sensor in those hours
+        # TODO 2. Compare how much each neighbor changed in those hours with how much it usually
+        #         changes in the same number of hours
+        #       -> neighbors changed as usual: the sensor was probably stuck
+        #       -> neighbors were also steady: it was probably the weather, keep the values
+        #       -> too few neighbors or they disagree: leave it as not confirmed
+        # TODO 3. Save the decision in stuck_sensors, and turn only the confirmed values to NaNs
+        return
+
+
     # ———————————————————————— CLEANING METHODS FINISH HERE ————————————————————————————————————————
 
 
@@ -652,7 +766,7 @@ class Station:
     # This is a Tier 1 approximation of the correlation coefficients.
     def tier_1_correlation(self, cols_a=LINEAR_METEOROLOGICAL_COLUMNS, cols_b=LINEAR_METEOROLOGICAL_COLUMNS, method='spearman', alpha=0.05, data=None):
 
-        # 0. Validate/lowercase the column arguments like profile does
+        # 0. Validate/lowercase the column arguments like weather_profile does
         cols_a = self.validate_lower(cols_a)
         cols_b = self.validate_lower(cols_b)
         method = method.lower()
