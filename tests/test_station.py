@@ -285,5 +285,49 @@ class StationTest(unittest.TestCase):
         self.assertEqual(suspect['2025-10-05 19:00:00'], 'PM10')
 
 
+    def test_baseline_check_finds_the_august_change(self):
+        jumps = self.station.baseline_jumps
+        # The three sensors change within a day of each other
+        august = jumps[jumps['date'].astype(str).isin(['2025-08-12', '2025-08-13'])]
+        self.assertEqual(set(august['variable']), {'dioxido_azufre', 'oxido_nitrico', 'monoxido_carbono'})
+        self.assertFalse({'particulas_PM10', 'particulas_PM25', 'ozono'} & set(jumps['variable']))
+
+    def test_balanced_mean_corrects_uneven_missing_data(self):
+        station = make_station(SAMPLE)
+        # Temperature equal to the hour of the day, missing on most nights
+        hour = station.df['datetime'].dt.hour
+        station.df['temperatura'] = hour.astype(float)
+        night = (hour >= 18) & (station.df['datetime'].dt.day % 10 != 0)
+        station.df.loc[night, 'temperatura'] = np.nan
+        result = station.balanced_mean(columns='temperatura')
+        self.assertAlmostEqual(result['Balanced Mean'].loc['all', 'temperatura'], 11.5)
+        self.assertLess(result['Mean'].loc['all', 'temperatura'], 10)
+        self.assertAlmostEqual(result['Measured'].loc['all', 'temperatura'], 1 - night.mean())
+
+        # A day without its nights has 18 of 24 hours, a day with fewer is left blank
+        station.df.loc[(station.df['date'].astype(str) == '2025-05-05') & (hour < 2), 'temperatura'] = np.nan
+        daily = station.balanced_mean('date', 'temperatura')['Balanced Mean']['temperatura']
+        daily.index = daily.index.astype(str)
+        self.assertAlmostEqual(daily['2025-05-06'], 8.5)
+        self.assertTrue(np.isnan(daily['2025-05-05']))
+
+    def test_fill_gaps_only_fills_short_and_trusted_gaps(self):
+        station = make_station(SAMPLE)
+        ozone = pd.Series(np.arange(len(station.df), dtype=float))
+        ozone[[0, 100, 101, 102, 200, 201, 202, 203, 300]] = np.nan
+        station.df['ozono'] = ozone
+        station.spikes = pd.DataFrame({'datetime': [station.df['datetime'][301]], 'variable': ['ozono']})
+        result = station.fill_gaps('ozono')
+        filled = result['Filled']['ozono']
+        self.assertEqual(list(filled[filled].index), [100, 101, 102])
+        np.testing.assert_allclose(result['Data']['ozono'][[100, 101, 102]], [100, 101, 102])
+        self.assertTrue(station.df['ozono'].isna()[100])
+
+        wind = self.station.fill_gaps('velocidad_viento')['Filled']['velocidad_viento']
+        self.assertFalse((wind & self.station.df['is_calm']).any())
+        with self.assertRaises(ValueError):
+            self.station.fill_gaps('direccion_viento')
+
+
 if __name__ == '__main__':
     unittest.main()

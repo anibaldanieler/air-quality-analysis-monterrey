@@ -40,6 +40,7 @@ class Station:
         self._spike_check()
         self._stuck_sensor_check()
         self._particle_check()
+        self._baseline_check()
 
     # ————————————————————————— HELPER METHODS BEGIN HERE ——————————————————————————————————————————
 
@@ -527,6 +528,73 @@ class Station:
         })[conflict].reset_index(drop=True)
 
 
+    # This method flags sudden changes in the baseline of the pollutants, which can happen when a
+    # sensor is recalibrated or replaced. The baseline is the low value of each day, since it
+    # depends less on traffic and plumes than the mean
+    # It does not change the values, since a change in the weather can also move the baseline
+    # Weather variables are left out because their baseline jumps naturally (e.g. cold fronts)
+    # Important to note that it does not see slow drifts, or jumps in the first or last 15 days
+    def _baseline_check(self):
+        WINDOW = 15         # days compared on each side
+        MIN_DAYS = 8        # days with data needed on each side
+        BASELINE_LIMIT = 4  # times the normal day-to-day change of the baseline
+
+        jumps = []
+        for col in self.POLLUTANT_COLUMNS:
+
+            # Get the baseline of each day (10th percentile), if it has at least half of its hours
+            by_day = self.df.groupby('date')[col]
+            baseline = by_day.quantile(0.10).where(by_day.count() >= 12)
+            values = baseline.to_numpy()
+
+            # Compare the typical baseline before and after each day, relative to how much it
+            # normally changes from day to day
+            severity = np.zeros(len(values))
+            for day in range(WINDOW, len(values) - WINDOW + 1):
+                before, after = values[day - WINDOW:day], values[day:day + WINDOW]
+                if min(np.sum(~np.isnan(before)), np.sum(~np.isnan(after))) < MIN_DAYS:
+                    continue
+                change = np.nanmedian(after) - np.nanmedian(before)
+                normal_change = np.nanmedian(np.abs(np.concatenate([
+                    before - np.nanmedian(before), after - np.nanmedian(after)
+                ]))) * 1.4826  # turns the median distance into a standard deviation
+                if normal_change > 0:
+                    severity[day] = abs(change) / normal_change
+
+            # The days around a jump also pass the limit, so take the strongest one, discard its
+            # surroundings, and repeat until there are none left
+            while severity.max() > BASELINE_LIMIT:
+                day = severity.argmax()
+
+                # Move to the day that best separates both levels
+                start, end = day - WINDOW, day + WINDOW
+                splits = range(max(start + MIN_DAYS, day - 3), min(end - MIN_DAYS, day + 3) + 1)
+                errors = [
+                    np.nansum(np.abs(part - np.nanmedian(part)))
+                    for split in splits for part in (values[start:split], values[split:end])
+                ]
+                split = splits[np.argmin(np.add(errors[::2], errors[1::2]))]
+
+                before, after = np.nanmedian(values[start:split]), np.nanmedian(values[split:end])
+                jumps.append({
+                    'date': baseline.index[split],
+                    'variable': col,
+                    'before': before,
+                    'after': after,
+                    'ratio': after / before if before > 0 else np.nan,
+                    'severity': severity[day],
+                })
+                severity[start:end] = 0
+
+        # Save the list of jumps and warn the user
+        self.baseline_jumps = pd.DataFrame(
+            jumps, columns=['date', 'variable', 'before', 'after', 'ratio', 'severity']
+        ).sort_values(['date', 'variable'], ignore_index=True)
+        if len(jumps) > 0:
+            warnings.warn(f"Station {self.station_number}: the baseline of some pollutants changes suddenly "
+                          f"({len(jumps)} jump(s)), see baseline_jumps. The values were not changed")
+
+
     # ———————————————————————— CLEANING METHODS FINISH HERE ————————————————————————————————————————
 
 
@@ -744,6 +812,96 @@ class Station:
                     ax.set_xlabel(met)
         fig.tight_layout()
         fig.show()
+
+
+    # This method calculates means that are not biased by when the data is missing. For example, if
+    # a sensor fails mostly at night, a normal mean counts the day too much. Here each month and
+    # hour of the day counts according to its real length, not to how many values it has
+    # Use groupby to get one mean per group (e.g. 'season', 'weekday'), or leave it empty to get
+    # one for the whole record. With 'date' it gives daily means of the days with enough hours
+    #
+    # Pitfalls:
+    #   - It assumes that, within the same month and hour, the missing values are like the
+    #     measured ones. It does not help if the sensor fails because pollution is high or low
+    #   - In station 148 PM2.5 also fails more when the air is cleaner, so its mean stays too high
+    #   - A month and hour with few values counts as much as a complete one, so check Measured
+    def balanced_mean(self, groupby=None, columns=LINEAR_METEOROLOGICAL_COLUMNS + POLLUTANT_COLUMNS):
+        MIN_COVERAGE = 0.75  # part of the group's time that needs to have data
+
+        # 1. Validate/lowercase the column arguments
+        columns = self.validate_lower(columns)
+        groupby = [] if groupby is None else self.validate_lower(groupby)
+
+        # 2. Divide the record into small blocks of the same group, month, and hour of the day
+        group_keys = [self.df[g] for g in groupby] or [pd.Series('all', index=self.df.index, name='record')]
+        block_keys = [self.df['datetime'].dt.to_period('M').rename('block_month'),
+                      self.df['datetime'].dt.hour.rename('block_hour')]
+        blocks = self.df[columns].groupby(group_keys + block_keys)
+        means = blocks.mean()
+        hours = blocks.size()
+
+        # 3. Average the blocks, each one weighted by its real number of hours
+        levels = list(range(len(group_keys)))
+        covered_hours = means.notna().mul(hours, axis=0).groupby(level=levels).sum()
+        balanced = means.mul(hours, axis=0).groupby(level=levels).sum() / covered_hours.where(covered_hours > 0)
+
+        # 4. Get how much of the time was covered by blocks with data and how much was measured
+        total_hours = hours.groupby(level=levels).sum()
+        coverage = covered_hours.div(total_hours, axis=0)
+        groups = self.df[columns].groupby(group_keys)
+
+        # 5. Return the normal and balanced means, leaving blank the groups with too little data
+        return {
+            'Mean': groups.mean(),
+            'Balanced Mean': balanced.where(coverage >= MIN_COVERAGE),
+            'Coverage': coverage,
+            'Measured': groups.count().div(total_hours, axis=0),
+        }
+
+
+    # This method fills the short gaps with a straight line between the values on each side. It
+    # returns the filled data and a table that marks which values were filled. The station's df is
+    # not changed
+    #
+    # Pitfalls:
+    #   - Filled values are estimates, do not count them as measurements in significance tests
+    #   - It makes the data look smoother, and it cannot recover a peak that happened in the gap
+    #   - Precipitation and wind direction are left out, a straight line makes no sense for them
+    def fill_gaps(self, columns=None, max_hours=3):
+
+        # 1. Validate/lowercase the column arguments
+        allowed = [c for c in self.LINEAR_METEOROLOGICAL_COLUMNS + self.POLLUTANT_COLUMNS
+                   if c != 'precipitacion_pluvial']
+        columns = allowed if columns is None else self.validate_lower(columns)
+        not_allowed = [c for c in columns if c not in allowed]
+        if not_allowed:
+            raise ValueError(f"Gaps cannot be filled for: {not_allowed}")
+
+        data = self.df[columns].copy()
+        filled = pd.DataFrame(False, index=data.index, columns=columns)
+        for col in columns:
+            missing = data[col].isna()
+
+            # 2. Number the gaps and get their length
+            gap = (missing != missing.shift()).cumsum()
+            short = missing & (missing.groupby(gap).transform('size') <= max_hours)
+
+            # 3. Do not trust a gap that starts or ends in a flagged value
+            flagged = self.df['datetime'].isin(self.spikes.loc[self.spikes['variable'] == col, 'datetime'])
+            next_to_flag = flagged.shift(1, fill_value=False) | flagged.shift(-1, fill_value=False)
+
+            # 4. Calm hours are missing wind speeds on purpose, they are not a gap to fill
+            avoid = next_to_flag
+            if col == 'velocidad_viento':
+                avoid = avoid | self.df['is_calm']
+            short = short & ~(avoid & missing).groupby(gap).transform('any')
+
+            # 5. Fill only inside the record, not before the first value or after the last one
+            line = data[col].interpolate(limit_area='inside')
+            filled[col] = short & line.notna()
+            data[col] = data[col].where(~filled[col], line)
+
+        return {'Data': data, 'Filled': filled}
 
 
     # This method removes the usual daily and seasonal cycles from the linear variables. For each

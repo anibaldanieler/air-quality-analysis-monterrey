@@ -13,6 +13,10 @@ This project analyzes a decade of hourly meteorological and air-pollutant measur
 
 * Spike and stuck-sensor checks — flag values far outside the hours around them (`station.spikes`) and values repeated for too many hours (`station.stuck_sensors`). The values are kept, because real events such as dust storms can also look like spikes. Confirming stuck sensors with neighboring stations is pending.
 
+* Baseline check — flags sudden changes in the low values of each pollutant, which can mean that a sensor was recalibrated or replaced (`station.baseline_jumps`). It reliably finds changes in SO₂, but misses many in PM and ozone because their baseline varies more.
+
+* Uneven and missing data — `balanced_mean` corrects means for sensors that fail more at some hours or months, and `fill_gaps` fills gaps of up to 3 hours and marks them.
+
 * Particle check — flags the hours where PM₂.₅ is higher than PM₁₀, which is physically impossible, and which of the two looks more suspect (`station.particle_conflicts`). Both values are kept.
 
 * Automated data-quality auditing — classifies each variable's missingness (station-wide outages vs. sensor-specific faults), measures outage duration and severity, and reports data completeness so downstream analyses rest on a known foundation.
@@ -121,6 +125,10 @@ An anomaly is how far a measurement is from normal for its hour and time of year
 
 ## Known Data Issues
 * **The wind direction of station 148 jumps on September 24, 2025,** between 11:00 and 12:00. The typical afternoon direction goes from about 196° to about 87° and stays there until the end of the year, at every hour of the day. Turning one period by about 110° makes it match the other, which suggests that the sensor was turned or reinstalled. The cleaning pipeline detects it and gives a warning. It is not known which period is correct, so the data is not corrected. Until this is resolved, do not combine both periods in any wind-direction analysis (`wind_rose`, `circular_direction`, `pollution_rose`), and do not read the angles as true compass directions.
+
+* **The baselines of SO₂, CO, and NO jump on August 12-13, 2025.** SO₂ and NO drop by about half and CO triples within a day of each other, which suggests that the instruments were serviced. CO jumps again on September 10 and December 14. Do not read these changes as changes in the air.
+* **PM₂.₅ is missing more often in the evening and when the air is cleaner,** so its mean is too high. `balanced_mean` corrects only part of this.
+* **Units are not confirmed.** The [rsinaica](https://github.com/diegovalle/rsinaica) package labels SINAICA data as ppm (gases), µg/m³ (PM), °C, %, mmHg (pressure), mm (precipitation), m/s, and W/m². The precipitation of 2025 adds up to only 18.4, too low for Monterrey in mm, so it may be in inches.
 
 ## Background
 The Monterrey metropolitan area sits in a basin ringed by the Sierra Madre Oriental, a setting that traps pollutants under thermal inversions and gives its air quality a strong dependence on terrain and wind. This project began as a way to apply data science and machine learning to environmental monitoring in my hometown, turning a large, messy public dataset into reliable, interpretable insights about local air quality.
