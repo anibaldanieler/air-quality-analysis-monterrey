@@ -74,11 +74,12 @@ class StationTest(unittest.TestCase):
 
     def test_bootstrap_matches_resampling_by_hand(self):
         rng = np.random.default_rng(1)
-        x = rng.integers(0, 20, 300).astype(float)  # includes ties
-        y = x + rng.normal(0, 10, 300)
+        x = rng.integers(0, 20, 12 * 24).astype(float)  # includes ties
+        y = x + rng.normal(0, 10, len(x))
         x[5] = np.nan
-        drawn = rng.integers(0, 300, size=(5, 300))
-        counts = np.array([np.bincount(d, minlength=300) for d in drawn]).astype(float)
+        drawn_days = rng.integers(0, 12, size=(5, 12))
+        counts = np.array([np.bincount(days, minlength=12) for days in drawn_days])
+        drawn = [(days[:, None] * 24 + np.arange(24)).ravel() for days in drawn_days]
         for method in ('spearman', 'pearson'):
             fast = Station._bootstrap_correlations(x, y, counts, method)
             by_hand = [pd.Series(x[d]).corr(pd.Series(y[d]), method=method) for d in drawn]
@@ -478,19 +479,6 @@ class StationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             station.pollution_rose('source_1')
 
-    def test_level_baseline_removes_shifts_and_scales(self):
-        station = make_station(SAMPLE)
-        df = station.df
-        original = np.exp(np.random.default_rng(0).normal(0, 0.5, len(df)))
-        days = df['datetime']
-        values = original * np.where(days >= '2025-04-01', 2, 1) + np.where(days >= '2025-08-01', 3, 0)
-        df['ozono'] = values
-        dates = [pd.Timestamp('2025-04-01').date(), pd.Timestamp('2025-08-01').date()]
-        station.baseline_jumps = pd.DataFrame({'date': dates, 'variable': ['ozono'] * 2})
-        leveled = station._level_baseline('ozono')
-        self.assertLess(np.median(np.abs(leveled - original)), 0.1)
-
-
     # Saves the tables as yearly files and builds a station from their folder
     def station_from_folder(self, **files):
         with tempfile.TemporaryDirectory() as folder:
@@ -540,18 +528,18 @@ class StationTest(unittest.TestCase):
 
     def test_outages(self):
         variables = Station.MEASUREMENT_COLUMNS
-        raw = self.raw[self.raw['datetime'] >= '2025-03-01'].set_index('datetime').copy()
-        raw[variables] = raw[variables].fillna(1)
+        # A station without failures
+        hours = pd.date_range('2025-03-01', '2025-12-31 23:00', freq='h', name='datetime')
+        raw = self.raw.set_index('datetime').reindex(hours)
+        raw[variables] = raw[variables].where(raw[variables] >= 0, 1)
+        raw[['radiacion_solar', 'presion_barometrica']] = [1, 714]
+        raw['estacion'] = 148
         # One outage where only ozone works, one at night with only radiation, and a dead sensor
         raw.loc['2025-04-01 10:00':'2025-04-01 14:00', [v for v in variables if v != 'ozono']] = np.nan
         raw.loc['2025-05-01 00:00':'2025-05-01 02:00', [v for v in variables if v != 'radiacion_solar']] = np.nan
         raw.loc['2025-05-01 00:00':'2025-05-01 02:00', 'radiacion_solar'] = 0
         raw.loc['2025-06-01':, 'particulas_PM25'] = np.nan
         raw.loc['2025-07-01 00:00':'2025-07-01 09:00', 'monoxido_carbono'] = np.nan
-        raw = raw.reindex(pd.date_range('2025-03-01', raw.index.max(), freq='h', name='datetime'))
-        gaps = raw['estacion'].isna()
-        raw.loc[gaps, variables] = 1
-        raw['estacion'] = 148
         station = self.station_from_folder(data=raw.reset_index())
         outages = station.outages
         self.assertEqual(outages['length'].tolist(), [5, 3])

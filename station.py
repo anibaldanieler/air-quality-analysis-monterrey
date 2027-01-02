@@ -26,7 +26,7 @@ class Station:
     MEASUREMENT_COLUMNS = METEOROLOGICAL_COLUMNS + POLLUTANT_COLUMNS
 
     # Pollutants that are emitted and do not repeat each other, used to find sources. CO is left
-    # out because its baseline jumps three times in 2025, add it if the sensor of the station is good
+    # out because its baseline jumps often and makes the sources change more between years
     PMF_COLUMNS = ['particulas_PM10', 'particulas_PM25', 'oxido_nitrico', 'dioxido_nitrogeno', 'dioxido_azufre']
 
     def __init__(self, csv_path, station_number, lat, lon, alt):
@@ -1287,7 +1287,7 @@ class Station:
     @staticmethod
     def _draw_blocks(n_days, block_days, n_boot, seed):
         if not 1 <= block_days <= n_days // 2:
-            raise ValueError(f"block_days must be between 1 and {n_days // 2}")
+            raise ValueError(f"block_days must be between 1 and {n_days // 2}, because the record has {n_days} days")
         if n_boot < 2:
             raise ValueError("n_boot must be at least 2")
 
@@ -1300,42 +1300,45 @@ class Station:
 
 
     # This helper computes the correlation between x and y once per bootstrap replicate. Each row
-    # of counts says how many times every hour was drawn in that replicate. Counting the draws
+    # of day_counts says how many times every day was drawn in that replicate. Counting the draws
     # gives the same answer as building each resampled dataset, but it is much faster
     @staticmethod
-    def _bootstrap_correlations(x, y, counts, method):
+    def _bootstrap_correlations(x, y, day_counts, method):
 
-        # 1. Keep the pairwise-complete rows
+        # 1. Keep the pairwise-complete rows, and the day of each one
         valid = ~(np.isnan(x) | np.isnan(y))
-        x, y, counts = x[valid], y[valid], counts[:, valid]
+        day = np.flatnonzero(valid) // 24
+        x, y = x[valid], y[valid]
 
         # 2. Number the distinct values in increasing order (ties share the same number)
         x_values, x_codes = np.unique(x, return_inverse=True)
         y_values, y_codes = np.unique(y, return_inverse=True)
 
-        results = np.full(len(counts), np.nan)
-        for k, w in enumerate(counts):
-            a, b = x, y
+        results = np.full(len(day_counts), np.nan)
+        for k, counts in enumerate(day_counts.astype(float)):
+            # Give each day's count to its hours, then count how many times each value was drawn
+            w = counts[day]
+            n = w.sum()
+            if n == 0:
+                continue
+            x_totals = np.bincount(x_codes, weights=w, minlength=len(x_values))
+            y_totals = np.bincount(y_codes, weights=w, minlength=len(y_values))
+            a, b = x_values, y_values
 
             # 3. Spearman is the correlation of the ranks, so rank again within each replicate
             #    (tied values get their average rank)
             if method == 'spearman':
-                x_totals = np.bincount(x_codes, weights=w, minlength=len(x_values))
-                y_totals = np.bincount(y_codes, weights=w, minlength=len(y_values))
-                a = (np.cumsum(x_totals) - x_totals / 2)[x_codes]
-                b = (np.cumsum(y_totals) - y_totals / 2)[y_codes]
+                a = np.cumsum(x_totals) - x_totals / 2
+                b = np.cumsum(y_totals) - y_totals / 2
 
             # 4. Correlation where each hour counts as many times as it was drawn
-            n = w.sum()
-            if n == 0:
-                continue
-            a = a - (w @ a) / n
-            b = b - (w @ b) / n
-            spread = np.sqrt((w @ a ** 2) * (w @ b ** 2))
+            a = a - (x_totals @ a) / n
+            b = b - (y_totals @ b) / n
+            spread = np.sqrt((x_totals @ a ** 2) * (y_totals @ b ** 2))
 
             # A replicate where a variable never changes has no correlation, leave it as NaN
             if spread > 0:
-                results[k] = (w @ (a * b)) / spread
+                results[k] = ((w * a[x_codes]) @ b[y_codes]) / spread
 
         return results
 
@@ -1368,9 +1371,6 @@ class Station:
         day_counts = self._draw_blocks(n_days, block_days, n_boot, seed)
         n_blocks = int(np.ceil(n_days / block_days))
 
-        # 2. Give each day's count to its 24 hours
-        counts = np.repeat(day_counts, 24, axis=1).astype(float)
-
         # ———————————————————————————— Statistics for Each Pair ————————————————————————————
         corr_df, se_df, lower_df, upper_df, raw_p_value_df, adjusted_p_df = [
             pd.DataFrame(np.nan, index=cols_a, columns=cols_b, dtype=float) for _ in range(6)
@@ -1393,14 +1393,14 @@ class Station:
                     # A perfect correlation does not vary between replicates
                     se, lower, upper, p = 0.0, r, r, 0.0
                 else:
-                    # 3. Get the correlation in every replicate
+                    # 2. Get the correlation in every replicate
                     replicates = self._bootstrap_correlations(
                         df[a].to_numpy(dtype=float), df[b].to_numpy(dtype=float),
-                        counts, method
+                        day_counts, method
                     )
                     se = np.nanstd(replicates, ddof=1)
 
-                    # 4. Use the Fisher transformation, z = arctanh(r), because z is close to
+                    # 3. Use the Fisher transformation, z = arctanh(r), because z is close to
                     #    normally distributed and keeps the interval between -1 and 1
                     z = np.arctanh(r)
                     z_se = np.nanstd(np.arctanh(np.clip(replicates, -1 + 1e-12, 1 - 1e-12)), ddof=1)
@@ -1762,6 +1762,25 @@ class Station:
         return {'Events': events, **results}
 
 
+    # This helper gets the Lomb-Scargle periodogram: the fraction of the variance explained by a wave
+    # that repeats each number of times in the record. Since the hours are evenly spaced, the sums
+    # it needs come from the fast Fourier transform, which takes seconds with many years of data
+    @staticmethod
+    def _periodogram(values, repetitions):
+        valid = ~np.isnan(values)
+        centered = np.where(valid, values - values[valid].mean(), 0)
+
+        # 1. Get the sums of the values and of the hours with data, times the waves
+        waves = np.fft.fft(centered)[repetitions]
+        hours = np.fft.fft(valid.astype(float))[2 * repetitions % len(values)]
+
+        # 2. Move each wave so that the missing hours do not mix its sine and cosine
+        moved = waves * np.exp(-0.5j * np.angle(hours))
+        cosine = moved.real ** 2 / ((valid.sum() + np.abs(hours)) / 2)
+        sine = moved.imag ** 2 / np.maximum((valid.sum() - np.abs(hours)) / 2, 1e-12)
+        return (cosine + sine) / (centered @ centered)
+
+
     # This method finds the cycles that repeat in each variable and how long it remembers its past:
     #   - Cycles: a Lomb-Scargle periodogram, which works with missing hours. Share is the fraction
     #     of the variance explained by a wave with that period, and Strength is how many times it
@@ -1799,17 +1818,14 @@ class Station:
 
             # ————————————————————————————————— Cycles —————————————————————————————————
             # 3. Get the share of the variance explained by each period
-            power = sp.signal.lombscargle(
-                np.flatnonzero(valid).astype(float), values[valid] - values[valid].mean(),
-                2 * np.pi / periods, normalize=True
-            )
+            power = self._periodogram(values, repetitions)
 
             # 4. Get the limit for random peaks. A variable with memory has more power in the long
             #    periods, so each period is compared with the median of the periods around it. The
             #    power of random data follows an exponential distribution, which gives the limit
-            background = np.array([
-                np.median(power[(repetitions >= r / 1.5) & (repetitions <= r * 1.5)]) for r in repetitions
-            ])
+            first = np.searchsorted(repetitions, repetitions / 1.5)
+            last = np.searchsorted(repetitions, repetitions * 1.5, side='right')
+            background = np.array([np.median(power[i:j]) for i, j in zip(first, last)])
             limit = background / np.log(2) * np.log(len(periods) / alpha)
             strength = power / limit
 
@@ -1883,6 +1899,8 @@ class Station:
                                  'velocidad_viento'),
                   responses=POLLUTANT_COLUMNS, max_lag=12, alpha=0.05, block_days=14, n_boot=1000, seed=0, data=None):
         ORDERS = [(1, 0, 0), (2, 0, 0), (3, 0, 0), (2, 0, 1)]  # ARIMA models to try (p, d, q)
+        FIT_HOURS = 365 * 24  # one year is enough to learn the memory of a variable
+        MIN_HOURS = 30 * 24   # hours with data needed, pairs with less are left blank
 
         # 1. Validate/lowercase the column arguments
         drivers = self.validate_lower(drivers)
@@ -1911,16 +1929,24 @@ class Station:
             x = scaled[driver].to_numpy(dtype=float)
 
             # ———————————————————————————————— Prewhitening ————————————————————————————————
-            # 4. Fit the ARIMA models to the driver and keep the best one (lowest AIC) of those that
-            #    converged. The warnings about the starting values are not a problem
+            if np.sum(~np.isnan(x)) < MIN_HOURS:
+                models.append({'driver': driver, 'order': None, 'Memory Left': np.nan})
+                continue
+
+            # 4. Fit the ARIMA models to the year of the driver with the most data, and keep the best
+            #    one (lowest AIC) of those that converged. The warnings about the starting values
+            #    are not a problem
+            hours_in_year = pd.Series(~np.isnan(x)).rolling(FIT_HOURS, min_periods=1).sum()
+            year_end = max(hours_in_year.idxmax() + 1, min(FIT_HOURS, len(x)))
+            x_year = x[max(0, year_end - FIT_HOURS):year_end]
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
-                fits = [ARIMA(x, order=order, trend='c').fit() for order in ORDERS]
+                fits = [ARIMA(x_year, order=order, trend='c').fit() for order in ORDERS]
             fits = [fit for fit in fits if fit.mle_retvals['converged']] or fits
             model = min(fits, key=lambda fit: fit.aic)
 
             # 5. Get the unexpected changes of the driver, and check how much memory they have left
-            driver_changes = pd.Series(np.where(np.isnan(x), np.nan, model.resid))
+            driver_changes = pd.Series(np.where(np.isnan(x), np.nan, model.apply(x).resid))
             models.append({
                 'driver': driver,
                 'order': model.model.order,
@@ -1930,6 +1956,8 @@ class Station:
             for response in responses:
                 # 6. Apply the same model to the response
                 y = scaled[response].to_numpy(dtype=float)
+                if np.sum(~np.isnan(y)) < MIN_HOURS:
+                    continue
                 response_changes = pd.Series(np.where(np.isnan(y), np.nan, model.apply(y).resid))
 
                 # ————————————————————————— Correlation at Each Lag ————————————————————————
@@ -2084,49 +2112,14 @@ class Station:
         }
 
 
-    # This helper returns a pollutant with its baseline jumps removed, so that all the record has
-    # the same level. A sensor can change in two ways, and the one that fits better is used:
-    #   - Shift: the same amount is added to all the values
-    #   - Scale: all the values are multiplied by the same number
-    def _level_baseline(self, pollutant):
-        WINDOW = pd.Timedelta(days=15)    # compared on each side, like in _baseline_check
-        LEVELS = np.arange(0.1, 0.95, 0.1)  # percentiles compared
-
-        values = self.df[pollutant].astype(float)
-        days = self.df['datetime'].dt.normalize()
-        shift, scale = np.zeros(len(values)), np.ones(len(values))
-        jumps = self.baseline_jumps
-        for date in pd.to_datetime(jumps.loc[jumps['variable'] == pollutant, 'date']).sort_values():
-
-            # 1. Get the percentiles on each side of the jump
-            before = values[(days < date) & (days >= date - WINDOW)].quantile(LEVELS).to_numpy()
-            after = values[(days >= date) & (days < date + WINDOW)].quantile(LEVELS).to_numpy()
-
-            # 2. Get the best shift and the best scale, and how far each one is from the data
-            jump_shift = np.median(after - before)
-            jump_scale = np.median(after) / np.median(before) if np.median(before) > 0 else np.nan
-            shift_error = np.abs(after - before - jump_shift).sum()
-            scale_error = np.abs(after - before * jump_scale).sum()
-
-            # 3. Add it to the jumps that came before
-            rows = (days >= date).to_numpy()
-            if scale_error < shift_error:
-                shift[rows] *= jump_scale
-                scale[rows] *= jump_scale
-            else:
-                shift[rows] += jump_shift
-
-        # 4. Remove the jumps. The period with the lowest shift is the reference, since an added
-        #    amount is not pollution
-        shift = shift - (shift / scale).min() * scale
-        return ((values - shift) / scale).clip(lower=0)
-
-
     # This helper prepares the data of PMF: the values (in times their mean), the weight of each
     # one (1 / uncertainty^2), and the means. Values that are missing or flagged have a weight of 0
     def _pmf_data(self, pollutants, error):
-        # 1. Remove the baseline jumps and put all the pollutants in the same scale
-        values = pd.DataFrame({pollutant: self._level_baseline(pollutant) for pollutant in pollutants})
+        MIN_HOURS = 30 * 24
+
+        # 1. Put all the pollutants in the same scale. The baseline jumps are not corrected: with
+        #    several years the corrections accumulate, and the sources change more between years
+        values = self.df[pollutants].astype(float)
         means = values.mean()
         values = values / means
 
@@ -2143,45 +2136,75 @@ class Station:
 
         # 4. Use the hours with most of the pollutants, the others cannot be separated in sources
         usable[usable.sum(axis=1) <= len(pollutants) / 2] = False
+        if usable.any(axis=1).sum() < MIN_HOURS:
+            raise ValueError(f"PMF needs at least {MIN_HOURS // 24} days with most of these pollutants: {pollutants}")
         weights = (1 / uncertainty ** 2).where(usable, 0)
         return values.where(usable, 0).to_numpy(), weights.to_numpy(), means
 
 
-    # This helper finds the contributions (hours x sources) and the profiles (sources x pollutants)
-    # that best rebuild the values when multiplied, without negatives. It improves one source at a
-    # time while the others stay fixed, and repeats until the error stops changing
-    # counts is how many times each hour is counted, used by the bootstrap
+    # This helper gets the contributions (hours x sources) that best rebuild the values with the given
+    # profiles, without negatives. With few sources it is solved exactly: use all the sources,
+    # and for the hours where one would be negative, try every smaller group of sources and keep
+    # the one that explains the most
     @staticmethod
-    def _pmf_fit(values, weights, contributions, profiles, counts=None, max_iter=2000, tolerance=1e-7):
-        G, F = contributions.copy(), profiles.copy()
-        k = len(F)
-        counted = weights if counts is None else weights * counts[:, None]
-        weighted, counted_values = weights * values, counted * values
-        error = np.inf
+    def _pmf_contributions(values, weights, profiles):
+        k = len(profiles)
+        target = (weights * values) @ profiles.T
+        overlap = (weights @ (profiles[:, None] * profiles[None]).reshape(k * k, -1).T).reshape(-1, k, k)
+        # A tiny amount in the diagonal avoids dividing by 0 if a source is empty
+        overlap = overlap + np.eye(k) * (1e-9 * overlap.max() + 1e-300)
 
-        def improve(current, target, overlap):
-            for _ in range(3):
-                for j in range(k):
-                    others = (overlap[:, j] * current).sum(axis=1) - overlap[:, j, j] * current[:, j]
-                    current[:, j] = np.maximum(0, (target[:, j] - others) / np.maximum(overlap[:, j, j], 1e-12))
+        G = np.linalg.solve(overlap, target[:, :, None])[:, :, 0]
+        pending = np.flatnonzero((G < 0).any(axis=1))
+        G[pending] = 0
+        explained = np.zeros(len(pending))
+        for size in range(1, k):
+            for group in itertools.combinations(range(k), size):
+                group = list(group)
+                group_target = target[np.ix_(pending, group)]
+                group_overlap = overlap[pending][:, group][:, :, group]
+                solution = np.linalg.solve(group_overlap, group_target[:, :, None])[:, :, 0]
+                gain = (solution * group_target).sum(axis=1)
+                better = (solution >= 0).all(axis=1) & (gain > explained)
+                explained[better] = gain[better]
+                rows = pending[better]
+                G[rows] = 0
+                G[np.ix_(rows, group)] = solution[better]
+        return G
 
-        for _ in range(max_iter):
-            # 1. Improve the contributions of each hour, then the profiles
-            improve(G, weighted @ F.T, (weights @ (F[:, None] * F[None]).reshape(k * k, -1).T).reshape(-1, k, k))
-            profiles_by_pollutant = F.T.copy()
-            improve(profiles_by_pollutant, counted_values.T @ G,
-                    (counted.T @ (G[:, :, None] * G[:, None]).reshape(-1, k * k)).reshape(-1, k, k))
-            F = profiles_by_pollutant.T
 
-            # 2. Keep the contributions with a mean of 1, the profiles carry the amounts
-            size = np.maximum(G.mean(axis=0), 1e-12)
-            G, F = G / size, F * size[:, None]
+    # This helper finds the profiles (sources x pollutants) and contributions with the smallest
+    # error. Each time it tries new profiles it gets their best contributions, so the only thing
+    # left to search is the profiles, which are few numbers even with many years of data
+    # counts is how many times each hour is counted, used by the bootstrap
+    def _pmf_fit(self, values, weights, profiles, counts=None):
+        shape = profiles.shape
+        counts = np.ones(len(values)) if counts is None else counts
 
-            # 3. Stop when the error does not improve
-            last, error = error, (counted * (values - G @ F) ** 2).sum()
-            if last - error < tolerance * error:
-                break
-        return G, F, error
+        # 1. Only use the hours with data that were drawn
+        drawn = (counts > 0) & weights.any(axis=1)
+        x, w, c = values[drawn], weights[drawn], counts[drawn][:, None]
+        size = (c * w * x ** 2).sum()
+
+        # 2. Error of some profiles, and the direction in which it grows
+        def error_of(flat):
+            F = flat.reshape(shape)
+            G = self._pmf_contributions(x, w, F)
+            difference = G @ F - x
+            weighted = c * w * difference
+            return (weighted * difference).sum() / size, (2 * G.T @ weighted / size).ravel()
+
+        # 3. Search the profiles with the smallest error, all of them above 0
+        best = sp.optimize.minimize(
+            error_of, profiles.ravel(), jac=True, method='L-BFGS-B', bounds=[(0, None)] * profiles.size,
+            options={'maxiter': 500, 'ftol': 1e-9, 'gtol': 1e-7}
+        )
+        F = best.x.reshape(shape)
+
+        # 4. Keep the contributions with a mean of 1, the profiles carry the amounts
+        G = self._pmf_contributions(values, weights, F)
+        amount = np.maximum(np.average(G, axis=0, weights=counts * weights.any(axis=1)), 1e-12)
+        return G / amount, F * amount[:, None], best.fun * size
 
 
     # This helper fits PMF from several random starts, keeps the best one, and repeats it with the
@@ -2189,24 +2212,19 @@ class Station:
     # each pollutant that comes from each source), with their sources in the same order
     def _pmf_solve(self, values, weights, sources, starts, block_days, n_boot, seed):
         rng = np.random.default_rng(seed)
+        def random_profiles():
+            return rng.random((sources, values.shape[1])) + 0.1
+        def shares_of(F):
+            return F / np.maximum(F.sum(axis=0), 1e-12)
 
         # 1. Fit it from random starts, since it can get stuck in a solution that is not the best
-        fits = []
-        for _ in range(starts):
-            start = rng.random((len(values), sources)), rng.random((sources, values.shape[1])) + 0.1
-            fits.append(self._pmf_fit(values, weights, *start))
+        fits = [self._pmf_fit(values, weights, random_profiles()) for _ in range(starts)]
         contributions, profiles, error = min(fits, key=lambda fit: fit[2])
 
         # 2. Order the sources from the largest to the smallest
-        used = weights.any(axis=1)
-        def shares_of(G, F, counts):
-            amounts = np.average(G[used], axis=0, weights=counts[used])[:, None] * F
-            return amounts / np.maximum(amounts.sum(axis=0), 1e-12)
-
-        ones = np.ones(len(values))
-        order = np.argsort(-shares_of(contributions, profiles, ones).sum(axis=1))
+        order = np.argsort(-shares_of(profiles).sum(axis=1))
         contributions, profiles = contributions[:, order], profiles[order]
-        shares = shares_of(contributions, profiles, ones)
+        shares = shares_of(profiles)
 
         # 3. Repeat it in every replicate from a random start, and match its sources with the
         #    original ones (the order with the most similar shares)
@@ -2214,25 +2232,43 @@ class Station:
         orders = [list(order) for order in itertools.permutations(range(sources))]
         day_counts = self._draw_blocks(len(values) // 24, block_days, n_boot, seed)
         for b in range(n_boot):
-            counts = np.repeat(day_counts[b], 24).astype(float)
-            start = contributions, rng.random(profiles.shape) + 0.1
-            G, F, _ = self._pmf_fit(values, weights, *start, counts=counts, tolerance=1e-6)
-            replicate = shares_of(G, F, counts)
+            _, F, _ = self._pmf_fit(values, weights, random_profiles(), np.repeat(day_counts[b], 24).astype(float))
+            replicate = shares_of(F)
             replicates[b] = replicate[min(orders, key=lambda order: np.abs(replicate[order] - shares).sum())]
 
         return contributions, profiles, shares, error, replicates
+
+
+    # This helper fits PMF to each year alone, and gets how much the shares change between years
+    def _pmf_year_spread(self, values, weights, shares, min_hours, seed):
+        rng = np.random.default_rng(seed)
+        orders = [list(order) for order in itertools.permutations(range(len(shares)))]
+        by_year = []
+        for year in self.df['year'].unique():
+            rows = (self.df['year'] == year).to_numpy()
+            if weights[rows].any(axis=1).sum() < min_hours or not weights[rows].any(axis=0).all():
+                continue
+            starts = [rng.random(shares.shape) + 0.1 for _ in range(3)]
+            fits = [self._pmf_fit(values[rows], weights[rows], start) for start in starts]
+            _, F, _ = min(fits, key=lambda fit: fit[2])
+            F = F / np.maximum(F.sum(axis=0), 1e-12)
+            by_year.append(F[min(orders, key=lambda order: np.abs(F[order] - shares).sum())])
+        return np.std(by_year, axis=0).mean() if len(by_year) > 1 else np.nan
 
 
     # This method helps to choose how many sources to use in pmf. For each number it gets:
     #   - Error: squared error per value, relative to the uncertainty. About 1 is a good fit, it
     #     always goes down with more sources
     #   - Stability: fraction of the replicates where all the sources are found again
+    #   - Year Spread: how much the shares change (std) if each year is used alone. Real sources
+    #     should be similar every year, so this is the best check when there are several years
     #   - Lone Sources: sources that only explain one pollutant. These are not sources, they are a
     #     sign of using too many
-    # Choose the most sources that are still stable, without lone sources if possible
+    # Choose the most sources that are still stable and similar between years
     def pmf_choice(self, pollutants=PMF_COLUMNS, max_sources=3, error=0.15, block_days=14, n_boot=20, seed=0):
         MAX_CHANGE = 0.25  # a source is found again if its shares change less than this
         LONE_SHARE = 0.25  # a pollutant counts if the source explains at least this much of it
+        MIN_YEAR = 180 * 24  # hours with data to use a year alone
 
         pollutants = self.validate_lower(pollutants)
         values, weights, _ = self._pmf_data(pollutants, error)
@@ -2245,6 +2281,7 @@ class Station:
                 'sources': sources,
                 'Error': fit_error / (weights > 0).sum(),
                 'Stability': (np.abs(replicates - shares).max(axis=(1, 2)) < MAX_CHANGE).mean(),
+                'Year Spread': self._pmf_year_spread(values, weights, shares, MIN_YEAR, seed),
                 'Lone Sources': ((shares >= LONE_SHARE).sum(axis=1) <= 1).sum(),
             })
         return pd.DataFrame(rows).set_index('sources')
@@ -2271,9 +2308,10 @@ class Station:
     #     vehicles, or dust well needs the composition of the particles
     #   - The uncertainty of the sensors is unknown, error is an assumption (15% of the value)
     #     Repeat it with other values of error: the shares that change a lot are not reliable
-    #   - The shares also depend on how the baseline jumps are removed, mainly for SO2 and NO2
+    #   - The sudden changes of the sensors (see baseline_jumps) are not corrected, and can be
+    #     confused with changes of the sources
     #   - The confidence intervals only cover the days sampled, not these assumptions
-    def pmf(self, sources=2, pollutants=PMF_COLUMNS, error=0.15, alpha=0.05, block_days=14, n_boot=100, seed=0):
+    def pmf(self, sources=3, pollutants=PMF_COLUMNS, error=0.15, alpha=0.05, block_days=14, n_boot=100, seed=0):
 
         # 1. Validate/lowercase the arguments
         pollutants = self.validate_lower(pollutants)
