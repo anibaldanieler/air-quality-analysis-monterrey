@@ -29,6 +29,10 @@ class Station:
     # out because its baseline jumps often and makes the sources change more between years
     PMF_COLUMNS = ['particulas_PM10', 'particulas_PM25', 'oxido_nitrico', 'dioxido_nitrogeno', 'dioxido_azufre']
 
+    # NOx is left out, since it is the sum of NO and NO2
+    EVENT_COLUMNS = ['particulas_PM10', 'particulas_PM25', 'ozono', 'oxido_nitrico', 'dioxido_nitrogeno',
+                     'monoxido_carbono', 'dioxido_azufre']
+
     def __init__(self, csv_path, station_number, lat, lon, alt):
 
         # 1. Store identity/geography as attributes
@@ -2110,6 +2114,189 @@ class Station:
             'Ratio': self.df[pollutants] / expected,
             'Scores': scores,
         }
+
+
+    # This method separates the particles by size, which helps to tell where they come from:
+    #   - fine: PM2.5, mostly from combustion and from gases that turned into particles
+    #   - coarse: PM10 - PM2.5, mostly dust (soil, quarries, roads)
+    #   - fine_fraction: PM2.5 / PM10
+    # Each hour is then classified as coarse, mixed, or fine with its fine_fraction
+    # It returns the hours and the percentage of them in each type, for all the hours and for the
+    # ones with the most PM10 (the top 5% of the record)
+    #
+    # Pitfalls:
+    #   - Both sensors have errors, so the difference between them has more error than each one
+    #   - The limits are typical values and not exact, a source can be on both sides
+    #   - If one sensor loses calibration the fine_fraction changes as if the source had changed,
+    #     so compare the years before trusting a trend
+    #   - The particle conflicts, the spikes, and the stuck values are left out
+    def particle_split(self, coarse_limit=0.25, fine_limit=0.5, top=0.05):
+        MIN_PM10 = 10  # µg/m³, below this the fraction is mostly sensor error
+
+        # 1. Leave out the hours that cannot be trusted
+        pm10 = self.df['particulas_PM10'].astype(float)
+        pm25 = self.df['particulas_PM25'].astype(float)
+        unreliable = self.df[['is_particle_conflict', 'is_spike', 'is_stuck']].any(axis=1)
+        usable = pm10.notna() & pm25.notna() & (pm25 <= pm10) & ~unreliable
+
+        # 2. Split the particles
+        hours = pd.DataFrame({'datetime': self.df['datetime']})
+        hours['fine'] = pm25.where(usable)
+        hours['coarse'] = (pm10 - pm25).where(usable)
+        hours['fine_fraction'] = (pm25 / pm10).where(usable & (pm10 >= MIN_PM10))
+
+        # 3. Classify each hour
+        hours['type'] = pd.cut(
+            hours['fine_fraction'], [0, coarse_limit, fine_limit, 1],
+            labels=['coarse', 'mixed', 'fine'], include_lowest=True
+        )
+
+        # 4. Get the percentage of each type, in all the hours and in the ones with the most PM10
+        most_polluted = pm10 >= pm10[~unreliable].quantile(1 - top)
+        summary = pd.DataFrame({
+            'All Hours': hours['type'].value_counts(normalize=True, sort=False) * 100,
+            'Most Polluted': hours.loc[most_polluted, 'type'].value_counts(normalize=True, sort=False) * 100,
+        })
+
+        return {'Hours': hours, 'Summary': summary}
+
+
+    # This method makes a list of the pollution events: the times with much more pollution than
+    # expected from the weather and the routine. It uses the Ratio of weather_model, pass it as
+    # ratio if it was already calculated, since it takes around a minute with many years
+    # For each event it gets when it was, which pollutants went up and how much, the conditions
+    # during it, and a possible type:
+    #   - check sensor: most of its values are flagged (spike, stuck, or particle conflict)
+    #   - dust: PM10 went up, and most of it is coarse
+    #   - combustion: PM2.5 went up with a gas (CO, NO2, or SO2), or most of the PM10 is fine
+    #   - traffic: NO went up with CO or NO2, without particles
+    #   - SO2 source: only SO2 went up
+    #   - ozone: only ozone went up
+    #   - unclear: everything else
+    #
+    # Pitfalls:
+    #   - The type is only a first guess from simple rules, it does not prove the source
+    #   - Two pollutants can go up at the same time by chance. In 2025 the pollutants matched 80
+    #     times, and around 24 would be expected by chance
+    #   - The limits are relative to each pollutant, so there are always some events. Look first at
+    #     the ones with the highest times_expected and the most hours
+    #   - Events of different pollutants can overlap if they only share a few hours
+    #   - In a test with 30 events added to 2025, it found 5 of 10 when the pollution was 1.5 times
+    #     the normal, 9 of 10 when it was 2 times, and 10 of 10 when it was 3 times
+    #   - Some events are weather that the model did not learn, mainly in the pollutants with a low
+    #     Score
+    #   - The ratio is compared with the month around it, so drifts of the sensors do not create
+    #     events, but an event of several weeks is not seen either
+    #   - The wind direction of events in different wind_direction_periods cannot be compared
+    def event_catalog(self, pollutants=EVENT_COLUMNS, ratio=None):
+        WINDOW_DAYS = 30  # days around each hour used as its normal level
+        SPREADS = 2       # times the normal spread of the ratio
+        MIN_RATIO = 1.5   # times the expected pollution
+        MIN_HOURS = 3     # shorter events are left out
+        MAX_GAP = 2       # hours below the limit, or missing, that do not end an event
+        MIN_SHARED = 0.5  # part of the longest one that two pollutants need to share to be one event
+
+        # 1. Get how many times the expected pollution was measured
+        if ratio is None:
+            ratio = self.weather_model(pollutants)['Ratio']
+        pollutants = self.validate_lower(pollutants, ratio)
+
+        increases = []  # one row for each time that one pollutant went up
+        times_expected = pd.DataFrame(index=self.df.index, columns=pollutants, dtype=float)
+        for pollutant in pollutants:
+            # 2. Compare the logarithm of the ratio with the month around it
+            log_ratio = np.log(ratio[pollutant].where(ratio[pollutant] > 0).astype(float))
+            normal = log_ratio.rolling(WINDOW_DAYS * 24, center=True, min_periods=WINDOW_DAYS * 8).median()
+            difference = log_ratio - normal
+            times_expected[pollutant] = np.exp(difference)
+
+            # 3. Mark the hours far from the normal spread (from the median, so that the events do
+            #    not increase it)
+            spread = 1.4826 * difference.abs().median()
+            high = difference > max(SPREADS * spread, np.log(MIN_RATIO))
+
+            # 4. Join the hours separated by short gaps, and leave out the short runs
+            run = (high != high.shift()).cumsum()
+            length = run.map(run.value_counts())
+            inside = (run > 1) & (run < run.iloc[-1])
+            high = high | (~high & inside & (length <= MAX_GAP))
+            run = (high != high.shift()).cumsum()
+            for rows in self.df.index[high].groupby(run[high]).values():
+                if len(rows) >= MIN_HOURS:
+                    increases.append({'pollutant': pollutant, 'first': rows[0], 'last': rows[-1]})
+        increases = pd.DataFrame(increases, columns=['pollutant', 'first', 'last'])
+        increases = increases.sort_values('first', ignore_index=True)
+
+        # 5. The pollutants that went up during mostly the same hours are one event. Each increase
+        #    starts as its own event, and the events that share an increase are joined
+        first, last = increases['first'].to_numpy(dtype=int), increases['last'].to_numpy(dtype=int)
+        event_number = np.arange(len(increases))
+        for k in range(len(increases)):
+            shared = np.minimum(last, last[k]) - np.maximum(first, first[k]) + 1
+            longest = np.maximum(last - first, last[k] - first[k]) + 1
+            same = shared >= MIN_SHARED * longest
+            event_number[np.isin(event_number, event_number[same])] = event_number[k]
+
+        flags = self.df[['is_particle_conflict', 'is_spike', 'is_stuck']].any(axis=1)
+        fine_fraction = self.particle_split()['Hours']['fine_fraction']
+        speed = self.df['velocidad_viento'].mask(self.df['is_calm'], 0)
+
+        events = []
+        for _, group in increases.groupby(event_number):
+            rows = self.df.loc[group['first'].min():group['last'].max()]
+            index = rows.index
+            involved = [p for p in pollutants if p in set(group['pollutant'])]
+            increase = times_expected.loc[index, involved].max()
+
+            # 6. Describe the conditions. The direction is averaged as vectors, and its steadiness
+            #    goes from 0 (from everywhere) to 1 (always from the same direction)
+            angle = np.deg2rad(rows['direccion_viento'].astype(float))
+            x, y = np.cos(angle).mean(), np.sin(angle).mean()
+            events.append({
+                'start': rows['datetime'].iloc[0],
+                'end': rows['datetime'].iloc[-1],
+                'hours': len(rows),
+                'pollutants': involved,
+                'strongest': increase.idxmax(),
+                'times_expected': increase.max(),
+                'fine_fraction': fine_fraction[index].median(),
+                'wind_speed': speed[index].mean(),
+                'wind_direction': np.rad2deg(np.arctan2(y, x)) % 360,
+                'direction_steadiness': np.hypot(x, y),
+                'humidity': rows['humedad_relativa'].mean(),
+                'rain': rows['precipitacion_pluvial'].sum(min_count=1),
+                'flagged_hours': int(flags[index].sum()),
+            })
+            events[-1]['possible_type'] = self._event_type(events[-1])
+
+        columns = ['start', 'end', 'hours', 'pollutants', 'strongest', 'times_expected', 'fine_fraction',
+                   'wind_speed', 'wind_direction', 'direction_steadiness', 'humidity', 'rain',
+                   'flagged_hours', 'possible_type']
+        return pd.DataFrame(events, columns=columns).sort_values('start', ignore_index=True)
+
+
+    # This helper guesses the type of an event from the pollutants that went up and the size of the
+    # particles, see event_catalog
+    @staticmethod
+    def _event_type(event):
+        COARSE_LIMIT, FINE_LIMIT = 0.25, 0.5  # same limits as particle_split
+        up = set(event['pollutants'])
+        particles = up & {'particulas_PM10', 'particulas_PM25'}
+        gases = up & {'monoxido_carbono', 'dioxido_nitrogeno', 'dioxido_azufre'}
+
+        if event['flagged_hours'] >= event['hours'] / 2:
+            return 'check sensor'
+        if 'particulas_PM10' in up and event['fine_fraction'] < COARSE_LIMIT:
+            return 'dust'
+        if ('particulas_PM25' in up and gases) or (particles and event['fine_fraction'] > FINE_LIMIT):
+            return 'combustion'
+        if 'oxido_nitrico' in up and up & {'monoxido_carbono', 'dioxido_nitrogeno'} and not particles:
+            return 'traffic'
+        if up == {'dioxido_azufre'}:
+            return 'SO2 source'
+        if up == {'ozono'}:
+            return 'ozone'
+        return 'unclear'
 
 
     # This helper prepares the data of PMF: the values (in times their mean), the weight of each

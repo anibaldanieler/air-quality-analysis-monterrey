@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import scipy as sp
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -558,6 +559,81 @@ class StationTest(unittest.TestCase):
         calm = self.station.df['is_calm'] & self.station.df['temperatura'].notna()
         self.assertGreater(calm.sum(), 0)
         self.assertFalse(self.station.sensor_missing.loc[calm, 'velocidad_viento'].any())
+
+
+    def test_particle_split(self):
+        result = self.station.particle_split()
+        hours = result['Hours'].dropna()
+        df = self.station.df.loc[hours.index]
+        np.testing.assert_allclose(hours['fine'] + hours['coarse'], df['particulas_PM10'].astype(float))
+        self.assertTrue((hours.loc[hours['type'] == 'fine', 'fine_fraction'] > 0.5).all())
+        self.assertTrue((hours.loc[hours['type'] == 'coarse', 'fine_fraction'] <= 0.25).all())
+        self.assertFalse(df[['is_particle_conflict', 'is_spike', 'is_stuck']].any(axis=None))
+        np.testing.assert_allclose(result['Summary'].sum(), 100)
+
+    def test_event_catalog_finds_planted_events(self):
+        rng = np.random.default_rng(0)
+        columns = Station.EVENT_COLUMNS
+        index = self.station.df.index
+        ratio = pd.DataFrame(np.exp(rng.normal(0, 0.1, (len(index), len(columns)))), index=index, columns=columns)
+        ratio.loc[1000:1007, 'dioxido_azufre'] = 4
+        ratio.loc[1003, 'dioxido_azufre'] = np.nan                   # a short gap does not split it
+        ratio.loc[3000:3009, ['oxido_nitrico', 'monoxido_carbono']] = 3
+        ratio.loc[5000:5009, 'ozono'] = 3
+        ratio.loc[5009:5018, 'oxido_nitrico'] = 3                    # only share one hour
+        ratio.loc[7000:7001, 'ozono'] = 5                            # too short
+        ratio.loc[2000:2900, 'particulas_PM10'] *= 2                 # a slow change is not an event
+        events = self.station.event_catalog(ratio=ratio)
+        events = events[events['hours'] >= 8]
+        self.assertEqual(events['hours'].tolist(), [8, 10, 10, 10])
+        self.assertEqual(events['pollutants'].tolist(), [
+            ['dioxido_azufre'], ['oxido_nitrico', 'monoxido_carbono'], ['ozono'], ['oxido_nitrico']])
+        self.assertEqual(events['start'].iloc[0], self.station.df['datetime'][1000])
+        self.assertAlmostEqual(events['times_expected'].iloc[0], 4, delta=0.2)
+
+    def test_event_types(self):
+        def event(pollutants, fine_fraction=np.nan, flagged_hours=0):
+            return Station._event_type({'pollutants': pollutants, 'fine_fraction': fine_fraction,
+                                        'flagged_hours': flagged_hours, 'hours': 10})
+        self.assertEqual(event(['particulas_PM10'], 0.2), 'dust')
+        self.assertEqual(event(['particulas_PM10'], 0.2, 5), 'check sensor')
+        self.assertEqual(event(['particulas_PM25', 'monoxido_carbono'], 0.4), 'combustion')
+        self.assertEqual(event(['oxido_nitrico', 'dioxido_nitrogeno']), 'traffic')
+        self.assertEqual(event(['dioxido_azufre']), 'SO2 source')
+        self.assertEqual(event(['ozono']), 'ozone')
+        self.assertEqual(event(['particulas_PM10'], 0.4), 'unclear')
+
+    # A station with only 10 days of data, and without some sensors
+    def test_short_record(self):
+        first = self.raw['datetime'].min().normalize()
+        raw = self.raw[self.raw['datetime'] < first + pd.Timedelta(days=10)].drop(columns='monoxido_carbono')
+        station = self.station_from_folder(data=raw)
+        self.assertEqual(len(station.df), 240)
+        station.tier_1_correlation()
+        station.sensor_types()
+        station.cycles()
+        self.assertTrue(station.weather_model()['Expected'].isna().all(axis=None))
+        self.assertTrue(station.event_catalog().empty)
+        with self.assertRaisesRegex(ValueError, 'the record has 10 days'):
+            station.tier_2_correlation()
+        with self.assertRaisesRegex(ValueError, 'at least 30 days'):
+            station.pmf()
+
+    def test_periodogram_matches_lombscargle(self):
+        values = self.station.df['ozono'].to_numpy(dtype=float)[:3000]
+        valid = ~np.isnan(values)
+        repetitions = np.arange(3, 700, 7)
+        slow = sp.signal.lombscargle(np.flatnonzero(valid).astype(float), values[valid] - values[valid].mean(),
+                                     2 * np.pi * repetitions / 3000, normalize=True)
+        np.testing.assert_allclose(Station._periodogram(values, repetitions), slow, rtol=1e-6)
+
+    def test_pmf_contributions_match_nnls(self):
+        rng = np.random.default_rng(0)
+        values, weights, profiles = rng.random((50, 5)), rng.random((50, 5)), rng.random((3, 5))
+        contributions = Station._pmf_contributions(values, weights, profiles)
+        for x, w, g in zip(values, weights, contributions):
+            best, _ = sp.optimize.nnls((np.sqrt(w) * profiles).T, np.sqrt(w) * x)
+            np.testing.assert_allclose(g, best, atol=1e-5)
 
 
 if __name__ == '__main__':

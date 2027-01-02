@@ -52,6 +52,12 @@ This project uses hourly measurements from the Instituto Nacional de Ecología y
 
 The raw data is publicly available by the Instituto Nacional de Ecología y Cambio Climático (INECC) at https://sinaica.inecc.gob.mx/. Because of its size, raw data files are not included in this repository. To reproduce the analyses, download the data from INECC and place it in a data/ directory as described below. The data from 2025 of a station is included as a sample, the file is included in data/sample/ for reference.
 
+### Known issues of the data
+* SINAICA sometimes returns rows from the wrong day or year. In files named `..._2020.csv` the rows from other years are removed when they are loaded (see `station.misdated_rows`)
+* Wind speed is in km/h until June 2, 2020 at 18:00 and in m/s after that. All of it is converted to m/s
+* The clock is standard time (UTC-6) all year, even when Monterrey used daylight saving time
+* Meteorological variables start in late 2016, and each station has years with sensors that were failing or stuck at 0. Check `station.sensor_types("year")` before using the full record, mainly for `pmf()`
+
 ## Project Structure
 ```
 air-quality-analysis-monterrey/
@@ -136,6 +142,12 @@ station.pollution_rose(data=leftover)
 station.pmf_choice()  # helps to choose the number of sources
 pmf = station.pmf(sources=3)
 station.pollution_rose(["source_1", "source_2", "source_3"], data=pmf["Contributions"])
+
+# Fine (combustion) and coarse (dust) particles
+particles = station.particle_split()
+
+# List of pollution events that the weather does not explain, with a possible type
+events = station.event_catalog(ratio=model["Ratio"])
 
 # Pollution rose with another estimate of where the air came from, e.g. a wind model. Here it
 # leaves out the hours after the wind sensor changed (see Known Data Issues)
