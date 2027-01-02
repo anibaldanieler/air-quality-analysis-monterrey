@@ -50,7 +50,7 @@ This project analyzes a decade of hourly meteorological and air-pollutant measur
 ## Data
 This project uses hourly measurements from the Instituto Nacional de Ecología y Cambio Climático (INEEC) air-quality monitoring network in the metropolitan area of Monterrey, Nuevo León, Mexico. The dataset spans from 2014 up until the present; however, meteorological variables and several pollutant concentrations started to be reported in August 15, 2016, so the data starts then. Overall, the data includes meteorological variables (temperature, relative humidity, barometric pressure, solar radiation, precipitation, wind speed and direction) and pollutant concentrations (PM₁₀, PM₂.₅, O₃, NO, NO₂, NOₓ, CO, and SO₂).
 
-The raw data is publicly available by the Instituto Nacional de Ecología y Cambio Climático (INECC) at https://sinaica.inecc.gob.mx/. Because of its size, raw data files are not included in this repository. To reproduce the analyses, download the data from INECC and place it in a data/ directory as described below. The data from 2025 of a station is included as a sample, the file is included in data/sample/ for reference.
+The raw data is publicly available by the Instituto Nacional de Ecología y Cambio Climático (INECC) at https://sinaica.inecc.gob.mx/. Because of its size, raw data files are not included in this repository. To reproduce the analyses, download the data with `data_retrieval.py` as described below. The data from 2025 of a station is included as a sample, the file is included in data/sample/ for reference.
 
 ### Known issues of the data
 * SINAICA sometimes returns rows from the wrong day or year. In files named `..._2020.csv` the rows from other years are removed when they are loaded (see `station.misdated_rows`)
@@ -64,7 +64,11 @@ air-quality-analysis-monterrey/
 ├── data/
 │   ├── ATTRIBUTION.md
 │   └── SINAICA_estacion_148_2025.csv
+├── tests/
+│   ├── test_data_retrieval.py
+│   └── test_station.py
 ├── LICENSE
+├── data_retrieval.py
 ├── README.md
 ├── requirements.txt
 └── station.py
@@ -73,6 +77,16 @@ air-quality-analysis-monterrey/
 git clone https://github.com/anibaldanieler/air-quality-analysis-monterrey.git
 cd air-quality-analysis-monterrey
 pip install -r requirements.txt
+
+## Download the data
+Each station is saved in its own folder, `SINAICA_Historico/San_Bernabe_(140)/`, with one file per year. The folder is ignored by git.
+```bash
+python data_retrieval.py 140 --inicio 2024 --fin 2025
+```
+The days that could not be downloaded are saved in `revisar/`, since they would look like a sensor failure. This asks for them again:
+```bash
+python data_retrieval.py 140 --reintentar
+```
 
 ## Usage
 ```python
