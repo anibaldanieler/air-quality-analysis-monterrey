@@ -853,3 +853,189 @@ class City:
             'Regional': regional_hours,
             'Local': local_hours,
         }
+
+
+    # This helper gets the wind of the whole city in each hour as a complex number (the real part
+    # points to North and the imaginary part to East, in m/s). It is the mean of the stations, and
+    # like the sensors it points to where the air comes FROM
+    def _city_wind(self, min_stations=3):
+        speed = self.table('velocidad_viento', clean=True)
+        vectors = speed * np.exp(1j * np.radians(self.table('direccion_viento', clean=True)))
+        return vectors.mean(axis=1).where(vectors.notna().sum(axis=1) >= min_stations).to_numpy()
+
+
+    # This helper leaves only the unexpected changes of a pollutant in a station. It starts from the
+    # anomalies, removes the memory (what the previous hour already told), and then what the
+    # weather of the same station explains in the same hour and the one before. The result is the
+    # position of each change among those of the same hour of the day (-0.5 to 0.5)
+    def _unexpected_changes(self, anomalies, pollutant, weather):
+        MIN_HOURS = 30 * 24  # a variable with less data is not used
+
+        def changes(column):
+            values = anomalies[column].reindex(self.datetime)
+            values = (values - values.mean()) / values.std()
+            return values - values.autocorr(1) * values.shift(1)
+
+        result = changes(pollutant)
+        weather = [column for column in weather if anomalies[column].notna().sum() >= MIN_HOURS]
+        if weather:
+            drivers = pd.DataFrame({column: changes(column) for column in weather})
+            drivers = pd.concat([drivers, drivers.shift(1).add_suffix(' before')], axis=1).assign(constant=1.0)
+            usable = drivers.notna().all(axis=1) & result.notna()
+            if usable.sum() < MIN_HOURS:
+                return pd.Series(np.nan, index=self.datetime)
+            weights = np.linalg.lstsq(drivers[usable], result[usable], rcond=None)[0]
+            result = (result - drivers.to_numpy() @ weights).where(usable)
+        return result.groupby(self.datetime.hour).rank(pct=True) - 0.5
+
+
+    # This helper gets, for every row of day_counts, how much the changes in x come before the ones
+    # in y: mean correlation with x some hours before, minus the one with x some hours after.
+    # Each hour has a weight. It also returns the correlations of each lag
+    @staticmethod
+    def _who_is_first(x, y, weights, lags, day_counts):
+        correlations = np.empty((len(day_counts), len(lags)))
+        for j, lag in enumerate(lags):
+            moved = pd.Series(x).shift(lag).to_numpy()
+            valid = ~(np.isnan(moved) | np.isnan(y))
+            a, b, w = np.where(valid, moved, 0), np.where(valid, y, 0), np.where(valid, weights, 0)
+            parts = np.stack([w, w * a, w * b, w * a * a, w * b * b, w * a * b])
+            n, sa, sb, saa, sbb, sab = (day_counts @ parts.reshape(6, -1, 24).sum(axis=2).T).T
+            with np.errstate(invalid='ignore', divide='ignore'):
+                correlations[:, j] = (n * sab - sa * sb) / np.sqrt((n * saa - sa ** 2) * (n * sbb - sb ** 2))
+        before = np.array(lags) > 0
+        return correlations[:, before].mean(axis=1) - correlations[:, ~before].mean(axis=1), correlations
+
+
+    # This method finds if the pollution travels between two stations with the wind. If it does, the
+    # station that gets the wind first should also change first, and the order should flip when
+    # the wind blows the other way. That flip is what is tested, because something that is always
+    # first (e.g. rush hour starting earlier in one place) does not flip.
+    #
+    # Steps for each pair of stations A and B:
+    #   - Get the unexpected changes of each station (see _unexpected_changes)
+    #   - Take the hours when the wind blows from A to B, and the ones from B to A
+    #   - Give both groups the same hours of the day and seasons. Important to note that without
+    #     this there is a false flip: in Monterrey the wind turns with the hour of the day, and
+    #     so does the order in which the stations change
+    #   - See who changes first in each group, and subtract them (flip)
+    # The flip is also measured with the wind of other years, where nothing can travel. It should
+    # be close to 0, and the real one should be much larger.
+    #
+    # It returns:
+    #   - Pairs: for each pollutant and pair, the distance, the matched hours of each group, who is first
+    #     with each wind (A to B should be positive, B to A also), the flip with its confidence
+    #     interval and p-values (corrected for all the pairs and pollutants), and if it travels
+    #   - Summary: pairs that travel and mean flip of each pollutant, next to the wrong years
+    #   - Lags: mean correlation between the station that gets the wind first and the other one. A
+    #     positive lag means that the one that gets the wind first changed before
+    #
+    # Pitfalls:
+    #   - It tells that changes travel, not how much pollution arrives or where it started
+    #   - With hourly data, stations that are less than an hour apart (about 6 km with the usual
+    #     wind) change in the same hour, so it may not be noticed
+    #   - The wind of the city is the mean of the stations, but the mountains can bend it in between
+    #   - It removes the weather measured at the stations, but other things can travel with the
+    #     air too (e.g. a change in the height where the pollution mixes)
+    #   - Not finding it does not mean that nothing travels, some pairs have few hours with one of
+    #     the winds
+    def travel(self, pollutants=Station.POLLUTANT_COLUMNS, remove_weather=True, alpha=0.05,
+               block_days=14, n_boot=500, seed=0):
+        WEATHER = ['temperatura', 'humedad_relativa', 'radiacion_solar', 'velocidad_viento']
+        LAGS = [-3, -2, -1, 1, 2, 3]  # hours
+        WIDTH = 45          # degrees, how far the wind can be from the line between the stations
+        MIN_SPEED = 0.8     # m/s, slower winds do not carry the air to the other station
+        MIN_HOURS = 200     # matched hours needed in each group, pairs with less are left blank
+        WRONG_YEARS = 2     # how many years the wind is moved to get the false flips
+
+        # 1. Validate/lowercase the arguments
+        pollutants = next(iter(self.clean.values())).validate_lower(pollutants)
+        weather = WEATHER if remove_weather else []
+
+        # 2. Draw the same days for all the stations, and get what each pair needs
+        n_days = len(self.datetime) // 24
+        observed = np.ones((1, n_days))
+        day_counts = np.vstack([observed, Station._draw_blocks(n_days, block_days, n_boot, seed)])
+        t_df = int(np.ceil(n_days / block_days)) - 1
+        t_critical = sp.stats.t.ppf(1 - alpha / 2, t_df)
+        groups = self.datetime.hour.to_numpy() * 4 + self.datetime.month.to_numpy() % 12 // 3
+
+        # 3. Get the weights of each pair for both winds. In each hour of the day and season, the
+        #    group with more hours counts less, so that both add up to the same
+        def pair_weights(wind, a, b):
+            first, second = self.clean[a], self.clean[b]
+            north = second.lat - first.lat
+            east = (second.lon - first.lon) * np.cos(np.radians(first.lat))
+            along = -np.real(wind * np.exp(-1j * np.angle(north + 1j * east)))  # positive from A to B
+            limit = np.maximum(np.abs(wind) * np.cos(np.radians(WIDTH)), MIN_SPEED)
+            masks = [along >= limit, -along >= limit]
+            counts = [np.bincount(groups[mask], minlength=96) for mask in masks]
+            matched = np.minimum(*counts)
+            weights = [np.where(mask, (matched / np.maximum(count, 1))[groups], 0) for mask, count in zip(masks, counts)]
+            return weights, matched.sum()
+
+        wind = self._city_wind()
+        years = [0] + [k for k in range(1, WRONG_YEARS + 1) if k * 365 < n_days]
+        pairs = list(itertools.combinations(self.clean, 2))
+        weights = {(year, pair): pair_weights(np.roll(wind, year * 365 * 24), *pair) for year in years for pair in pairs}
+
+        anomalies = {number: station.anomalies(list(dict.fromkeys(pollutants + weather))).set_index(station.df['datetime'])
+                     for number, station in self.clean.items()}
+
+        rows, wrong, lags = [], [], {}
+        for pollutant in pollutants:
+            changes = {number: self._unexpected_changes(anomalies[number], pollutant, weather).to_numpy()
+                       for number in self.clean}
+            by_lag = []
+            for a, b in pairs:
+                # 4. See who is first with each wind, and how much it flips
+                (toward, back), hours = weights[0, (a, b)]
+                row = {'pollutant': pollutant, 'A': a, 'B': b, 'km': self.distances.loc[a, b], 'hours': hours}
+                rows.append(row)
+                if hours < MIN_HOURS or np.isnan(changes[a]).all() or np.isnan(changes[b]).all():
+                    continue
+                with_wind, lags_toward = self._who_is_first(changes[a], changes[b], toward, LAGS, day_counts)
+                against, lags_back = self._who_is_first(changes[b], changes[a], back, LAGS, day_counts)
+                flip = with_wind + against
+                margin = t_critical * np.nanstd(flip[1:], ddof=1)
+                row.update({
+                    'A to B': with_wind[0], 'B to A': against[0], 'flip': flip[0],
+                    'CI Lower': flip[0] - margin, 'CI Upper': flip[0] + margin,
+                    'p-value': 2 * sp.stats.t.sf(abs(flip[0]) / np.nanstd(flip[1:], ddof=1), t_df),
+                })
+                by_lag.append((lags_toward[0] + lags_back[0]) / 2)
+
+                # 5. Repeat it with the wind of other years
+                for year in years[1:]:
+                    (toward, back), hours = weights[year, (a, b)]
+                    if hours >= MIN_HOURS:
+                        false_flip = (self._who_is_first(changes[a], changes[b], toward, LAGS, observed)[0]
+                                      + self._who_is_first(changes[b], changes[a], back, LAGS, observed)[0])
+                        wrong.append({'pollutant': pollutant, 'flip': false_flip[0]})
+            if by_lag:
+                lags[pollutant] = np.mean(by_lag, axis=0)
+
+        # 6. Correct the p-values for the number of comparisons (Benjamini-Hochberg)
+        columns = ['pollutant', 'A', 'B', 'km', 'hours', 'A to B', 'B to A', 'flip', 'CI Lower', 'CI Upper', 'p-value']
+        table = pd.DataFrame(rows, columns=columns)
+        tested = table['p-value'].notna()
+        table['Adjusted p-value'] = np.nan
+        if tested.any():
+            table.loc[tested, 'Adjusted p-value'] = sp.stats.false_discovery_control(table.loc[tested, 'p-value'])
+        table['travels'] = (table['Adjusted p-value'] < alpha) & (table['flip'] > 0)
+
+        # 7. Summarize each pollutant
+        by_pollutant = table[tested].groupby('pollutant')
+        wrong = pd.DataFrame(wrong, columns=['pollutant', 'flip'])
+        summary = pd.DataFrame({
+            'pairs': by_pollutant.size(),
+            'travels': by_pollutant['travels'].sum(),
+            'mean flip': by_pollutant['flip'].mean(),
+            'mean flip (wrong years)': wrong.groupby('pollutant')['flip'].mean(),
+        }).reindex(pollutants)
+
+        return {
+            'Pairs': table,
+            'Summary': summary,
+            'Lags': pd.DataFrame(lags, index=pd.Index(LAGS, name='lag')),
+        }

@@ -79,6 +79,10 @@ city.table("ozono", clean=True)  # one column per station
 parts = city.regional_local()
 parts["Difference"]  # how much each station adds compared with the average station
 city.clean[139].pollution_rose(data=parts["Local"][139])  # from where the local part comes
+
+# Which pollutants travel between the stations with the wind
+trips = city.travel()
+trips["Summary"]  # compare the flip with the one of the wrong years, which should be close to 0
 ```
 
 ## Project Structure

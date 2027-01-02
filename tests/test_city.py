@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import copy
 import unittest
 import warnings
 from pathlib import Path
@@ -162,6 +163,27 @@ class CityTest(unittest.TestCase):
             for name in ('spikes', 'stuck_sensors', 'particle_conflicts', 'baseline_jumps', 'wind_direction_jumps'):
                 self.assertEqual(list(getattr(self.city.clean[number], name).columns),
                                  list(getattr(self.city.stations[number], name).columns))
+
+    def test_travel_follows_the_wind(self):
+        city = copy.copy(self.city)
+        city.clean = copy.deepcopy(self.city.clean)
+        city._tables = {}
+        wind = city._city_wind()
+        from_north = np.where(np.real(np.nan_to_num(wind)) >= 0, 1, -1)
+        rng = np.random.default_rng(0)
+        source = pd.Series(rng.normal(size=len(wind) + 200)).ewm(alpha=0.3).mean().to_numpy()
+        for number, station in city.clean.items():
+            # The stations go from South to North, and the air takes one hour between them
+            source_hours = np.arange(len(wind)) + 100 + from_north * number
+            noise = rng.normal(scale=0.1, size=len(wind))
+            station.df['dioxido_azufre'] = 0.02 + 0.005 * (source[source_hours] + noise)
+            station.df['ozono'] = 0.02 + 0.005 * (source[100:100 + len(wind)] + noise)  # arrives at once
+        result = city.travel(['dioxido_azufre', 'ozono'], n_boot=100)
+        summary = result['Summary']
+        self.assertGreater(summary.loc['dioxido_azufre', 'travels'], 0)
+        self.assertGreater(summary.loc['dioxido_azufre', 'mean flip'], 0.1)
+        self.assertEqual(summary.loc['ozono', 'travels'], 0)
+        self.assertLess(abs(summary.loc['ozono', 'mean flip']), 0.05)
 
     def test_few_stations(self):
         with self.assertRaisesRegex(ValueError, 'at least 4'):
