@@ -58,6 +58,24 @@ The raw data is publicly available by the Instituto Nacional de Ecología y Camb
 * The clock is standard time (UTC-6) all year, even when Monterrey used daylight saving time
 * Meteorological variables start in late 2016, and each station has years with sensors that were failing or stuck at 0. Check `station.sensor_types("year")` before using the full record, mainly for `pmf()`
 
+## Several stations
+`City` compares the stations to decide which of their flags are sensor errors and which really happened. Each decision is *confirmed* (sensor error), *rejected* (it really happened), or *not sure*.
+```python
+from city import City
+
+city = City.from_folder("SINAICA_Historico")  # from 2021, see first_year
+
+city.summary()    # number of decisions of each check
+city.decisions    # every decision, with its reason and what was done
+city.facts        # location of the stations, and altitude according to their barometers
+city.drifts       # stations that move away from the others little by little
+
+# The original stations are not changed. The clean copies have the errors removed, and all the analyses
+city.stations[148].df
+city.clean[148].pollution_rose()
+city.table("ozono", clean=True)  # one column per station
+```
+
 ## Project Structure
 ```
 air-quality-analysis-monterrey/
@@ -65,9 +83,11 @@ air-quality-analysis-monterrey/
 │   ├── ATTRIBUTION.md
 │   └── SINAICA_estacion_148_2025.csv
 ├── tests/
+│   ├── test_city.py
 │   ├── test_data_retrieval.py
 │   └── test_station.py
 ├── LICENSE
+├── city.py
 ├── data_retrieval.py
 ├── README.md
 ├── requirements.txt
