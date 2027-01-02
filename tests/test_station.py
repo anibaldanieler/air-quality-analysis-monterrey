@@ -49,10 +49,13 @@ class StationTest(unittest.TestCase):
         self.assertGreater(counts[2025], 0)
         self.assertEqual(counts[2024], 0)
 
-    def test_daylight_saving_year_loads(self):
-        df = self.station_for_years(2018).df
-        self.assertEqual(len(df), 8760)
-        self.assertTrue(df['sun_elevation'].notna().all())
+    def test_clock_is_standard_time_in_every_year(self):
+        # The sun is highest at the same hour in the summers with daylight saving time
+        for year in [2018, 2025]:
+            df = self.station_for_years(year).df
+            self.assertEqual(len(df), 8760)
+            june = df[df['month'] == 6]
+            self.assertEqual(june.groupby(june['datetime'].dt.hour)['sun_elevation'].mean().idxmax(), 13)
 
     def test_cross_p_values_do_not_depend_on_column_order(self):
         rows = Station.POLLUTANT_COLUMNS
@@ -486,6 +489,53 @@ class StationTest(unittest.TestCase):
         station.baseline_jumps = pd.DataFrame({'date': dates, 'variable': ['ozono'] * 2})
         leveled = station._level_baseline('ozono')
         self.assertLess(np.median(np.abs(leveled - original)), 0.1)
+
+
+    # Saves the tables as yearly files and builds a station from their folder
+    def station_from_folder(self, **files):
+        with tempfile.TemporaryDirectory() as folder:
+            for name, table in files.items():
+                table.to_csv(Path(folder) / f'{name}.csv', index=False)
+            return make_station(folder)
+
+    def test_folder_with_yearly_files(self):
+        last_year = self.raw.assign(datetime=self.raw['datetime'] - pd.DateOffset(years=1))
+        # A row that SINAICA put in the file of the wrong year, and a file without some variables
+        wrong = last_year.iloc[:1].assign(datetime=pd.Timestamp('2001-02-01'), ozono=9)
+        last_year = pd.concat([wrong, last_year]).drop(columns=['temperatura', 'velocidad_viento'])
+        station = self.station_from_folder(SINAICA_estacion_148_2024=last_year, SINAICA_estacion_148_2025=self.raw)
+        df = station.df
+        self.assertEqual(station.misdated_rows, 1)
+        self.assertEqual(len(df), 8784 + 8760)
+        self.assertLess(df['ozono'].max(), 9)
+        self.assertEqual(df.loc[df['year'] == 2024, 'temperatura'].count(), 0)
+        pd.testing.assert_series_equal(
+            df.loc[df['year'] == 2025, 'velocidad_viento'].reset_index(drop=True),
+            self.station.df['velocidad_viento'])
+        with self.assertRaises(ValueError):
+            self.station_from_folder(a=self.raw.assign(estacion=139))
+
+    def test_new_station_starts_on_its_first_day(self):
+        recent = self.raw[self.raw['datetime'].between('2025-10-20 05:00', '2025-12-18 20:00')]
+        df = self.station_from_folder(data=recent).df
+        self.assertEqual(df['datetime'].iloc[0], pd.Timestamp('2025-10-20'))
+        self.assertEqual(df['datetime'].iloc[-1], pd.Timestamp('2025-12-18 23:00'))
+
+    def test_wind_is_in_the_same_units(self):
+        old = self.raw.assign(datetime=self.raw['datetime'] - pd.DateOffset(years=5))
+        raw = old.set_index('datetime')['velocidad_viento']
+        df = self.station_from_folder(data=old).df.set_index('datetime')['velocidad_viento']
+        self.assertAlmostEqual(df['2020-06-02 18:00:00'], raw['2020-06-02 18:00:00'] / 3.6)
+        self.assertAlmostEqual(df['2020-06-02 19:00:00'], raw['2020-06-02 19:00:00'])
+
+    def test_calm_wind_uses_the_floor_of_each_year(self):
+        last_year = self.raw.assign(datetime=self.raw['datetime'] - pd.DateOffset(years=1))
+        last_year['velocidad_viento'] = last_year['velocidad_viento'].clip(lower=1)
+        last_year.loc[5000, 'velocidad_viento'] = 0.2
+        df = self.station_from_folder(a=last_year, b=self.raw).df
+        calm = df.groupby('year')['is_calm'].sum()
+        self.assertEqual(calm[2024], (last_year['velocidad_viento'] <= 1).sum())
+        self.assertEqual(calm[2025], self.station.df['is_calm'].sum())
 
 
 if __name__ == '__main__':

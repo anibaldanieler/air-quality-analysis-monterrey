@@ -1,0 +1,5 @@
+
+# Station data stays on the computer, it does not go in the repository
+SINAICA_Historico/
+SINAICA_Historico.zip
+SINAICA_estacion_*.csv

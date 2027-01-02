@@ -4,6 +4,8 @@ import matplotlib.pyplot as plt
 import scipy as sp
 import warnings
 import itertools
+import re
+from pathlib import Path
 from statsmodels.tsa.arima.model import ARIMA
 from sklearn.ensemble import HistGradientBoostingRegressor
 from collections import namedtuple
@@ -35,12 +37,13 @@ class Station:
         self.lon = lon
         self.alt = alt
 
-        # 2. Load raw data
-        raw = pd.read_csv(csv_path)
+        # 2. Load raw data, csv_path can be a file, a list of files, or the folder of the station
+        raw = self._load_files(csv_path)
 
         # 3. Cleaning Pipeline
         self.df = self._datetime_cleaning(raw)
         self._in_range()
+        self._wind_units()
         self._solar_processing()
         self._wind_processing()
         self._wind_direction_check()
@@ -121,9 +124,56 @@ class Station:
 
     # ———————————————————————— CLEANING METHODS BEGIN HERE —————————————————————————————————————————
 
+    # This method loads the files of a station into a single table
+    # Important to note that SINAICA sometimes returns the wrong days (e.g. it gives rows of
+    # 2001-02-01 when asked for 2020-10-20), so the files that have a year in their name
+    # (..._2020.csv) only keep the rows of that year
+    def _load_files(self, csv_path):
+        # Get the list of files
+        if isinstance(csv_path, (str, Path)):
+            path = Path(csv_path)
+            files = sorted(path.glob('*.csv')) if path.is_dir() else [path]
+        else:
+            files = [Path(file) for file in csv_path]
+        if not files:
+            raise ValueError(f"There are no csv files in {csv_path}")
+
+        tables = []
+        self.misdated_rows = 0
+        for file in files:
+            table = pd.read_csv(file)
+            table['datetime'] = pd.to_datetime(table['datetime'])
+
+            # Make sure that the files of other stations do not get mixed
+            others = set(table['estacion'].dropna().unique()) - {self.station_number}
+            if others:
+                raise ValueError(f"{file.name} has data from other station(s): {others}")
+
+            # Remove the rows with the wrong year
+            year = re.search(r'_(\d{4})$', file.stem)
+            if year:
+                right_year = table['datetime'].dt.year == int(year.group(1))
+                self.misdated_rows += (~right_year).sum()
+                table = table[right_year]
+            tables.append(table)
+
+        # Join the files, keeping each hour once
+        raw = pd.concat(tables, ignore_index=True).drop_duplicates('datetime')
+
+        # Add the variables that the station does not measure as empty columns, so that the
+        # analyses always find them
+        for column in self.MEASUREMENT_COLUMNS:
+            if column not in raw.columns:
+                raw[column] = np.nan
+
+        return raw
+
+
     # This method ensures correct format, sort, and number of rows in datetime column
     # Creates a time and date column to add to the dataframe
     # Creates a season column to add to the dataframe
+    # The record goes from the first to the last day with data, since a station that is new or was
+    # closed is not missing those hours. The days without data in between are kept as empty rows
     def _datetime_cleaning(self, raw):
         # Ensure that the datetime column has datetime format
         raw['datetime'] = pd.to_datetime(raw['datetime'])
@@ -131,14 +181,17 @@ class Station:
         # Ensure that the dataframe is sorted by datetime
         raw = raw.sort_values('datetime')
 
-        # Get the first and last years for this dataset
-        first_year = raw['datetime'].dt.year.iloc[0]
-        last_year = raw['datetime'].dt.year.iloc[-1]
+        # Get the first and last days with data for this dataset
+        with_data = raw.loc[raw[self.MEASUREMENT_COLUMNS].notna().any(axis=1), 'datetime']
+        if with_data.empty:
+            raise ValueError("The files do not have any measurement")
+        first_day = with_data.iloc[0].normalize()
+        last_day = with_data.iloc[-1].normalize()
 
-        # Create a complete hourly range covering every year in the dataset
+        # Create a complete hourly range covering every day in the dataset
         full_hours = pd.date_range(
-            start=f'{first_year}-01-01 00:00:00',
-            end=f'{last_year}-12-31 23:00:00',
+            start=first_day,
+            end=last_day + pd.Timedelta(hours=23),
             freq='h'
         )
 
@@ -166,6 +219,9 @@ class Station:
         # Add seasons to the data frame
         raw.insert(6, 'season', raw['date'].apply(self.get_astronomical_season))
 
+        # Add year to the data frame
+        raw.insert(7, 'year', raw['datetime'].dt.year)
+
         return raw
 
 
@@ -181,7 +237,7 @@ class Station:
             'monoxido_carbono': (0, None),
             'oxido_nitrico': (0, None),
             'oxidos_nitrogeno': (0, None),
-            'radiacion_solar': (0, None),
+            'radiacion_solar': (0, 1500),  # the sun gives about 1361 W/m2 above the atmosphere
             'velocidad_viento': (0, None),
             'precipitacion_pluvial': (0, None),
             'humedad_relativa': (0, 100),  # percentage
@@ -199,6 +255,15 @@ class Station:
             self.df[col] = self.df[col].mask(below | above)
 
 
+    # This method puts all the wind speeds in m/s. SINAICA reported km/h until the units changed on
+    # June 2, 2020 at 19:00, when the wind of the 7 stations drops 3.6 times at the same hour
+    def _wind_units(self):
+        UNITS_CHANGE = pd.Timestamp('2020-06-02 19:00:00')
+
+        before = self.df['datetime'] < UNITS_CHANGE
+        self.df.loc[before, 'velocidad_viento'] /= 3.6
+
+
     # This method grabs the sun elevation values from pvlib and adds them to the dataframe
     # It then uses the sun elevation values to find Sentinels values and clean these to NA
     # Important to note that pvlib assumes flat terrain
@@ -206,19 +271,15 @@ class Station:
 
         # PART 1: Adding the sun elevation values
 
-        # Mexico observed daylight saving time until 2022, so in those years one hour is
-        # skipped in spring (shifted forward here) and one is repeated in fall (taken here
-        # as standard time)
-        times = pd.DatetimeIndex(self.df['datetime']).tz_localize(
-            'America/Monterrey',
-            nonexistent='shift_forward',
-            ambiguous=np.zeros(len(self.df), dtype=bool),
-        )
+        # The clock of the stations is in standard time (UTC-6) all year, even when Mexico had
+        # daylight saving time (until 2022): noon falls at the same hour in every year
+        # Important to note that the sign of this name is reversed, GMT+6 means UTC-6
+        times = pd.DatetimeIndex(self.df['datetime']).tz_localize('Etc/GMT+6')
         solpos = pvlib.solarposition.get_solarposition(
             times, latitude=self.lat, longitude=self.lon, altitude=self.alt,
         )
         # .values strips pvlib's own (tz-aware) index, so it aligns positionally with df
-        self.df.insert(8, 'sun_elevation', solpos['apparent_elevation'].values)
+        self.df.insert(9, 'sun_elevation', solpos['apparent_elevation'].values)
 
         # PART 2: Cleaning the solar anomalies
         SUN_ELEV_THRESHOLD = 10  # degrees
@@ -237,12 +298,19 @@ class Station:
     # This method identifies the wind speed sensor floor and turns those values into NaNs
     # It then also turns the wind direction of the corresponding values to NaNs
     def _wind_processing(self):
-        # Identify the lowest wind speed value reported by instrument to identify the
-        # sensor's floor
-        sentinel = self.df['velocidad_viento'].min()
+        MIN_REPEATS = 5  # hours at the floor in a year, a single low value is not the floor
 
-        # Identify the rows with calm winds (instrument floor)
-        is_sentinel = (self.df['velocidad_viento'] == sentinel)
+        # Identify the lowest wind speed value reported by instrument to identify the
+        # sensor's floor. It is done for each year, since the sensor can be replaced
+        def sensor_floor(speed):
+            hours = speed.value_counts()
+            repeated = hours[hours >= MIN_REPEATS]
+            return repeated.index.min() if len(repeated) > 0 else speed.min()
+
+        sentinel = self.df.groupby('year')['velocidad_viento'].transform(sensor_floor)
+
+        # Identify the rows with calm winds (at or below the instrument floor)
+        is_sentinel = (self.df['velocidad_viento'] <= sentinel)
 
         # Create an iscalm column to identify wind speeds below the instrument floor
         self.df['is_calm'] = is_sentinel
