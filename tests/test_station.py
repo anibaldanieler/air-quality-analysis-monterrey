@@ -105,5 +105,39 @@ class StationTest(unittest.TestCase):
                 self.station.tier_2_correlation(**bad)
 
 
+    def test_anomalies_match_calculation_by_hand(self):
+        df = self.station.df
+        result = self.station.anomalies('ozono')['ozono']
+        self.assertTrue(result.index.equals(df.index))
+        when = pd.Timestamp('2025-07-15 15:00')
+        days = [when + pd.Timedelta(days=d) for d in range(-15, 16) if d != 0]
+        values = df.set_index('datetime')['ozono']
+        expected = values[when] - values[days].mean()
+        self.assertAlmostEqual(result[df['datetime'] == when].item(), expected)
+
+    def test_anomalies_need_enough_days(self):
+        station = make_station(SAMPLE)
+        station.df['ozono'] = np.nan
+        station.df.loc[station.df['date'].astype(str) < '2025-01-11', 'ozono'] = 1.0
+        # Ten days of data leave only nine others to compare each one with
+        self.assertTrue(station.anomalies('ozono', min_days=10)['ozono'].isna().all())
+        self.assertEqual(station.anomalies('ozono', min_days=9)['ozono'].notna().sum(), 240)
+
+    def test_anomalies_reject_bad_arguments(self):
+        for bad in ({'columns': 'direccion_viento'}, {'window_days': 31}, {'min_days': 0}):
+            with self.assertRaises(ValueError):
+                self.station.anomalies(**bad)
+
+    def test_correlations_accept_anomalies(self):
+        data = self.station.anomalies()
+        pair = (['ozono'], ['velocidad_viento'])
+        expected = data['ozono'].corr(data['velocidad_viento'], method='spearman')
+        for result in (self.station.tier_1_correlation(*pair, data=data),
+                       self.station.tier_2_correlation(*pair, n_boot=20, data=data)):
+            self.assertAlmostEqual(result['Correlations'].iloc[0, 0], expected)
+        with self.assertRaises(ValueError):
+            self.station.tier_1_correlation(*pair, data=data.iloc[1:])
+
+
 if __name__ == '__main__':
     unittest.main()

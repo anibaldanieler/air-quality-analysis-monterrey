@@ -89,7 +89,21 @@ direction = station.circular_direction("time")
 pairs = (station.POLLUTANT_COLUMNS, station.LINEAR_METEOROLOGICAL_COLUMNS)
 quick = station.tier_1_correlation(*pairs)
 validated = station.tier_2_correlation(*pairs, block_days=14)
+
+# Same correlations after removing the usual daily and seasonal cycles
+anomalies = station.anomalies(window_days=30)
+corrected = station.tier_2_correlation(*pairs, data=anomalies)
 ```
+
+## Interpreting Anomalies
+An anomaly is how far a measurement is from normal for its hour and time of year, where normal is the mean of the same hour over the 15 days before and the 15 days after. Correlating anomalies removes links that exist only because two variables follow the same clock or calendar. Some pitfalls to keep in mind:
+
+* **Shared weather remains.** A hot, stagnant week raises several variables at once, so a correlation between anomalies is still not proof of cause.
+* **Regular sources are mostly removed.** Rush-hour traffic is part of the normal day. Compare raw and anomaly results instead of replacing one with the other.
+* **The window is a choice.** Episodes that last about as long as the window are partly absorbed into the normal. Check that conclusions hold with other windows (e.g. 20 and 46 days).
+* **Weekends are not corrected.** In the 2025 sample, NOₓ is about 17% lower on weekends. This changes the correlations little (by 0.05 at most), but it can link two pollutants that share traffic as a source.
+* **Precipitation and solar radiation give weak anomalies,** because most hours are zero.
+* **The edges of the record are less reliable,** because their normal comes from one side only.
 
 ## Background
 The Monterrey metropolitan area sits in a basin ringed by the Sierra Madre Oriental, a setting that traps pollutants under thermal inversions and gives its air quality a strong dependence on terrain and wind. This project began as a way to apply data science and machine learning to environmental monitoring in my hometown, turning a large, messy public dataset into reliable, interpretable insights about local air quality.

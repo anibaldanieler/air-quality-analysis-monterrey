@@ -91,6 +91,15 @@ class Station:
         return entries
 
 
+    # Chooses the data for the correlations: the cleaned data or an aligned table like anomalies
+    def _correlation_data(self, data):
+        if data is None:
+            return self.df
+        if not data.index.equals(self.df.index):
+            raise ValueError("data must have the same rows as the station's df")
+        return data
+
+
     # ———————————————————————— HELPER METHODS FINISH HERE ——————————————————————————————————————————
 
 
@@ -431,16 +440,67 @@ class Station:
         fig.show()
 
 
+    # This method removes the usual daily and seasonal cycles from the linear variables. For each
+    # hour it gets what is normal at that time of day and time of year (the mean of the same hour
+    # over the surrounding days) and subtracts it. What is left is the anomaly: how far above or
+    # below normal that hour was, in the original units. The result can be passed as the data
+    # argument of tier_1_correlation and tier_2_correlation.
+    #
+    # Pitfalls:
+    #   - Shared weather remains: a hot, stagnant week raises several variables at once
+    #   - Sources that repeat daily (e.g. rush hour) are mostly removed, so compare with raw data
+    #   - Episodes that last about as long as the window are partly absorbed into the normal
+    #   - The weekday-weekend difference is NOT removed, which matters between two pollutants
+    #   - Precipitation (mostly zeros) and solar radiation (zero at night) give weak anomalies
+    #   - Normals near the start and end of the record come from one side only
+    #   - Wind direction is an angle, so it has no anomaly and is left out
+    def anomalies(self, columns=LINEAR_METEOROLOGICAL_COLUMNS + POLLUTANT_COLUMNS, window_days=30, min_days=10):
+
+        # 0. Validate/lowercase the arguments
+        columns = self.validate_lower(columns)
+        not_linear = [c for c in columns if c not in self.LINEAR_METEOROLOGICAL_COLUMNS + self.POLLUTANT_COLUMNS]
+        if not_linear:
+            raise ValueError(f"Anomalies are not defined for: {not_linear}")
+        if window_days < 2 or window_days % 2 != 0:
+            raise ValueError("window_days must be an even number, half before and half after each day")
+        if not 1 <= min_days <= window_days:
+            raise ValueError("min_days must be between 1 and window_days")
+
+        result = pd.DataFrame(index=self.df.index)
+        for column in columns:
+
+            # 1. Arrange the variable as a table of days (rows) by hour of the day (columns), this
+            #    works because _datetime_cleaning leaves exactly 24 rows per day
+            by_day = pd.DataFrame(self.df[column].to_numpy(dtype=float).reshape(-1, 24))
+
+            # 2. Add up the same hour over the window, then take out the day itself so that an
+            #    unusual hour does not pull its own normal towards it
+            window = by_day.rolling(window_days + 1, center=True, min_periods=1)
+            totals = window.sum() - by_day.fillna(0)
+            n_days = window.count() - by_day.notna()
+
+            # 3. Get the normal, leaving it blank if there are too few days to trust it
+            normal = (totals / n_days).where(n_days >= min_days)
+
+            # 4. Subtract the normal and go back to a single hourly column
+            result[column] = (by_day - normal).to_numpy().reshape(-1)
+
+        return result
+
+
     # This method computes the correlation coefficients and approximates their significance using
     # the lag-1 autocorrelation approximation to get the effective sampel size. It then returns
     # the correlation coefficients, raw-pvalues, adjusted p-values, and a significance Mask.
     # This is a Tier 1 approximation of the correlation coefficients.
-    def tier_1_correlation(self, cols_a=LINEAR_METEOROLOGICAL_COLUMNS, cols_b=LINEAR_METEOROLOGICAL_COLUMNS, method='spearman', alpha=0.05):
+    def tier_1_correlation(self, cols_a=LINEAR_METEOROLOGICAL_COLUMNS, cols_b=LINEAR_METEOROLOGICAL_COLUMNS, method='spearman', alpha=0.05, data=None):
 
         # 0. Validate/lowercase the column arguments like profile does
         cols_a = self.validate_lower(cols_a)
         cols_b = self.validate_lower(cols_b)
         method = method.lower()
+
+        # 0b. Use the cleaned data unless other data is given, like the output of anomalies
+        df = self._correlation_data(data)
 
         # ———————————————————————————— Correlation Coefficients ————————————————————————————
 
@@ -449,7 +509,7 @@ class Station:
         #    -> store in a coefficient matrix (cols_a x cols_b)
         corr_df = pd.DataFrame(
             [
-                [self.df[a].corr(self.df[b], method=method) for b in cols_b]
+                [df[a].corr(df[b], method=method) for b in cols_b]
                 for a in cols_a
             ],
             index=cols_a,
@@ -461,11 +521,11 @@ class Station:
         #       -> note: use the SAME rows used for that pair (pairwise-complete),
         #          and be careful that NaN gaps don't corrupt the lag-1 shift
         autocorr_df_a = pd.DataFrame(
-            [[self.df[a].autocorr(lag=1) for a in cols_a]],
+            [[df[a].autocorr(lag=1) for a in cols_a]],
             columns=cols_a
         )
         autocorr_df_b = pd.DataFrame(
-                [[self.df[b].autocorr(lag=1) for b in cols_b]],
+                [[df[b].autocorr(lag=1) for b in cols_b]],
                 columns=cols_b
         )
 
@@ -481,7 +541,7 @@ class Station:
                 if cols_a == cols_b and j <= i:
                     continue
 
-                N = self.df[[column_a, column_b]].notna().all(axis=1).sum()
+                N = df[[column_a, column_b]].notna().all(axis=1).sum()
 
                 N_eff = (N * (1 - autocorr_df_a[column_a].iloc[0] * autocorr_df_b[column_b].iloc[0]) /
                          (1 + autocorr_df_a[column_a].iloc[0] * autocorr_df_b[column_b].iloc[0]))
@@ -615,7 +675,7 @@ class Station:
     # (1 - alpha) confidence intervals, which are per pair and not corrected for multiple
     # comparisons. This is a Tier 2 validation of the Tier 1 approximation.
     def tier_2_correlation(self, cols_a=LINEAR_METEOROLOGICAL_COLUMNS, cols_b=LINEAR_METEOROLOGICAL_COLUMNS,
-                           method='spearman', alpha=0.05, block_days=14, n_boot=1000, seed=0):
+                           method='spearman', alpha=0.05, block_days=14, n_boot=1000, seed=0, data=None):
 
         # 0. Validate/lowercase the arguments like tier_1_correlation does
         cols_a = self.validate_lower(cols_a)
@@ -624,7 +684,10 @@ class Station:
         if method not in ('spearman', 'pearson'):
             raise ValueError(f"Unknown method: {method}, choose either 'spearman' or 'pearson'")
 
-        n_days = len(self.df) // 24
+        # 0b. Use the cleaned data unless other data is given, like the output of anomalies
+        df = self._correlation_data(data)
+
+        n_days = len(df) // 24
         if not 1 <= block_days <= n_days // 2:
             raise ValueError(f"block_days must be between 1 and {n_days // 2}")
         if n_boot < 2:
@@ -662,7 +725,7 @@ class Station:
                 if cols_a == cols_b and j < i:
                     continue
 
-                r = self.df[a].corr(self.df[b], method=method)
+                r = df[a].corr(df[b], method=method)
 
                 if a == b or np.isclose(abs(r), 1):
                     # A perfect correlation does not vary between replicates
@@ -670,7 +733,7 @@ class Station:
                 else:
                     # 3. Get the correlation in every replicate
                     replicates = self._bootstrap_correlations(
-                        self.df[a].to_numpy(dtype=float), self.df[b].to_numpy(dtype=float),
+                        df[a].to_numpy(dtype=float), df[b].to_numpy(dtype=float),
                         counts, method
                     )
                     se = np.nanstd(replicates, ddof=1)
