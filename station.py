@@ -3,6 +3,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import scipy as sp
 import warnings
+import itertools
 from statsmodels.tsa.arima.model import ARIMA
 from sklearn.ensemble import HistGradientBoostingRegressor
 from collections import namedtuple
@@ -21,6 +22,10 @@ class Station:
                          'monoxido_carbono', 'dioxido_azufre', 'oxidos_nitrogeno']
 
     MEASUREMENT_COLUMNS = METEOROLOGICAL_COLUMNS + POLLUTANT_COLUMNS
+
+    # Pollutants that are emitted and do not repeat each other, used to find sources. CO is left
+    # out because its baseline jumps three times in 2025, add it if the sensor of the station is good
+    PMF_COLUMNS = ['particulas_PM10', 'particulas_PM25', 'oxido_nitrico', 'dioxido_nitrogeno', 'dioxido_azufre']
 
     def __init__(self, csv_path, station_number, lat, lon, alt):
 
@@ -84,7 +89,8 @@ class Station:
 
 
     # Method makes entries lowercase and makes sure they are columns in the database
-    def validate_lower(self, entries):
+    # If data is given, they can also be columns of that table (e.g. the contributions of pmf)
+    def validate_lower(self, entries, data=None):
         # Make sure that all capital letters are taken care off before checking for validity
         if isinstance(entries, str):
             entries = [self.PM_check(entries)]
@@ -92,7 +98,8 @@ class Station:
             entries = [self.PM_check(entry) for entry in entries]
 
         # Make sure that the groupby column name(s) is in the data frame
-        missing = [e for e in entries if e not in self.df.columns]
+        known = self.df.columns if data is None else self.df.columns.union(data.columns)
+        missing = [e for e in entries if e not in known]
         if missing:
             raise ValueError(f"Unknown grouping column(s): {missing}")
 
@@ -1318,7 +1325,7 @@ class Station:
                        block_days=14, n_boot=1000, seed=0, data=None, direction=None):
 
         # 0. Validate/lowercase the arguments
-        pollutants = self.validate_lower(pollutants)
+        pollutants = self.validate_lower(pollutants, data)
         df = self._analysis_data(data)
         if sectors < 2:
             raise ValueError("sectors must be at least 2")
@@ -1509,7 +1516,7 @@ class Station:
         MIN_EVENTS = 10      # events needed to report an hour
 
         # 1. Validate/lowercase the column arguments
-        pollutants = self.validate_lower(pollutants)
+        pollutants = self.validate_lower(pollutants, data)
         df = self._analysis_data(data)
 
         # 2. Find the stagnant hours. Calm hours have no wind speed, but they are stagnant too
@@ -1603,7 +1610,7 @@ class Station:
         REPETITIONS = 3      # times a cycle has to fit in the record
 
         # 1. Validate/lowercase the column arguments
-        columns = self.validate_lower(columns)
+        columns = self.validate_lower(columns, data)
         df = self._analysis_data(data)
 
         # 2. Choose the periods to test: the ones that fit a whole number of times in the record
@@ -1903,6 +1910,230 @@ class Station:
             'Leftover': self.df[pollutants] - expected,
             'Ratio': self.df[pollutants] / expected,
             'Scores': scores,
+        }
+
+
+    # This helper returns a pollutant with its baseline jumps removed, so that all the record has
+    # the same level. A sensor can change in two ways, and the one that fits better is used:
+    #   - Shift: the same amount is added to all the values
+    #   - Scale: all the values are multiplied by the same number
+    def _level_baseline(self, pollutant):
+        WINDOW = pd.Timedelta(days=15)    # compared on each side, like in _baseline_check
+        LEVELS = np.arange(0.1, 0.95, 0.1)  # percentiles compared
+
+        values = self.df[pollutant].astype(float)
+        days = self.df['datetime'].dt.normalize()
+        shift, scale = np.zeros(len(values)), np.ones(len(values))
+        jumps = self.baseline_jumps
+        for date in pd.to_datetime(jumps.loc[jumps['variable'] == pollutant, 'date']).sort_values():
+
+            # 1. Get the percentiles on each side of the jump
+            before = values[(days < date) & (days >= date - WINDOW)].quantile(LEVELS).to_numpy()
+            after = values[(days >= date) & (days < date + WINDOW)].quantile(LEVELS).to_numpy()
+
+            # 2. Get the best shift and the best scale, and how far each one is from the data
+            jump_shift = np.median(after - before)
+            jump_scale = np.median(after) / np.median(before) if np.median(before) > 0 else np.nan
+            shift_error = np.abs(after - before - jump_shift).sum()
+            scale_error = np.abs(after - before * jump_scale).sum()
+
+            # 3. Add it to the jumps that came before
+            rows = (days >= date).to_numpy()
+            if scale_error < shift_error:
+                shift[rows] *= jump_scale
+                scale[rows] *= jump_scale
+            else:
+                shift[rows] += jump_shift
+
+        # 4. Remove the jumps. The period with the lowest shift is the reference, since an added
+        #    amount is not pollution
+        shift = shift - (shift / scale).min() * scale
+        return ((values - shift) / scale).clip(lower=0)
+
+
+    # This helper prepares the data of PMF: the values (in times their mean), the weight of each
+    # one (1 / uncertainty^2), and the means. Values that are missing or flagged have a weight of 0
+    def _pmf_data(self, pollutants, error):
+        # 1. Remove the baseline jumps and put all the pollutants in the same scale
+        values = pd.DataFrame({pollutant: self._level_baseline(pollutant) for pollutant in pollutants})
+        means = values.mean()
+        values = values / means
+
+        # 2. Get the uncertainty: a part that grows with the value and a minimum for low values
+        uncertainty = np.sqrt((error * values) ** 2 + (0.1 * values.median()) ** 2)
+
+        # 3. Leave out the values with spikes, stuck sensors, or PM2.5 above PM10
+        usable = values.notna()
+        for _, spike in self.spikes[self.spikes['variable'].isin(pollutants)].iterrows():
+            usable.loc[self.df['datetime'] == spike['datetime'], spike['variable']] = False
+        usable[self.df['is_stuck']] = False
+        particles = [p for p in pollutants if p.startswith('particulas')]
+        usable.loc[self.df['is_particle_conflict'], particles] = False
+
+        # 4. Use the hours with most of the pollutants, the others cannot be separated in sources
+        usable[usable.sum(axis=1) <= len(pollutants) / 2] = False
+        weights = (1 / uncertainty ** 2).where(usable, 0)
+        return values.where(usable, 0).to_numpy(), weights.to_numpy(), means
+
+
+    # This helper finds the contributions (hours x sources) and the profiles (sources x pollutants)
+    # that best rebuild the values when multiplied, without negatives. It improves one source at a
+    # time while the others stay fixed, and repeats until the error stops changing
+    # counts is how many times each hour is counted, used by the bootstrap
+    @staticmethod
+    def _pmf_fit(values, weights, contributions, profiles, counts=None, max_iter=2000, tolerance=1e-7):
+        G, F = contributions.copy(), profiles.copy()
+        k = len(F)
+        counted = weights if counts is None else weights * counts[:, None]
+        weighted, counted_values = weights * values, counted * values
+        error = np.inf
+
+        def improve(current, target, overlap):
+            for _ in range(3):
+                for j in range(k):
+                    others = (overlap[:, j] * current).sum(axis=1) - overlap[:, j, j] * current[:, j]
+                    current[:, j] = np.maximum(0, (target[:, j] - others) / np.maximum(overlap[:, j, j], 1e-12))
+
+        for _ in range(max_iter):
+            # 1. Improve the contributions of each hour, then the profiles
+            improve(G, weighted @ F.T, (weights @ (F[:, None] * F[None]).reshape(k * k, -1).T).reshape(-1, k, k))
+            profiles_by_pollutant = F.T.copy()
+            improve(profiles_by_pollutant, counted_values.T @ G,
+                    (counted.T @ (G[:, :, None] * G[:, None]).reshape(-1, k * k)).reshape(-1, k, k))
+            F = profiles_by_pollutant.T
+
+            # 2. Keep the contributions with a mean of 1, the profiles carry the amounts
+            size = np.maximum(G.mean(axis=0), 1e-12)
+            G, F = G / size, F * size[:, None]
+
+            # 3. Stop when the error does not improve
+            last, error = error, (counted * (values - G @ F) ** 2).sum()
+            if last - error < tolerance * error:
+                break
+        return G, F, error
+
+
+    # This helper fits PMF from several random starts, keeps the best one, and repeats it with the
+    # bootstrap replicates. It returns the best fit and the shares of every replicate (fraction of
+    # each pollutant that comes from each source), with their sources in the same order
+    def _pmf_solve(self, values, weights, sources, starts, block_days, n_boot, seed):
+        rng = np.random.default_rng(seed)
+
+        # 1. Fit it from random starts, since it can get stuck in a solution that is not the best
+        fits = []
+        for _ in range(starts):
+            start = rng.random((len(values), sources)), rng.random((sources, values.shape[1])) + 0.1
+            fits.append(self._pmf_fit(values, weights, *start))
+        contributions, profiles, error = min(fits, key=lambda fit: fit[2])
+
+        # 2. Order the sources from the largest to the smallest
+        used = weights.any(axis=1)
+        def shares_of(G, F, counts):
+            amounts = np.average(G[used], axis=0, weights=counts[used])[:, None] * F
+            return amounts / np.maximum(amounts.sum(axis=0), 1e-12)
+
+        ones = np.ones(len(values))
+        order = np.argsort(-shares_of(contributions, profiles, ones).sum(axis=1))
+        contributions, profiles = contributions[:, order], profiles[order]
+        shares = shares_of(contributions, profiles, ones)
+
+        # 3. Repeat it in every replicate from a random start, and match its sources with the
+        #    original ones (the order with the most similar shares)
+        replicates = np.empty((n_boot, *shares.shape))
+        orders = [list(order) for order in itertools.permutations(range(sources))]
+        day_counts = self._draw_blocks(len(values) // 24, block_days, n_boot, seed)
+        for b in range(n_boot):
+            counts = np.repeat(day_counts[b], 24).astype(float)
+            start = contributions, rng.random(profiles.shape) + 0.1
+            G, F, _ = self._pmf_fit(values, weights, *start, counts=counts, tolerance=1e-6)
+            replicate = shares_of(G, F, counts)
+            replicates[b] = replicate[min(orders, key=lambda order: np.abs(replicate[order] - shares).sum())]
+
+        return contributions, profiles, shares, error, replicates
+
+
+    # This method helps to choose how many sources to use in pmf. For each number it gets:
+    #   - Error: squared error per value, relative to the uncertainty. About 1 is a good fit, it
+    #     always goes down with more sources
+    #   - Stability: fraction of the replicates where all the sources are found again
+    #   - Lone Sources: sources that only explain one pollutant. These are not sources, they are a
+    #     sign of using too many
+    # Choose the most sources that are still stable, without lone sources if possible
+    def pmf_choice(self, pollutants=PMF_COLUMNS, max_sources=3, error=0.15, block_days=14, n_boot=20, seed=0):
+        MAX_CHANGE = 0.25  # a source is found again if its shares change less than this
+        LONE_SHARE = 0.25  # a pollutant counts if the source explains at least this much of it
+
+        pollutants = self.validate_lower(pollutants)
+        values, weights, _ = self._pmf_data(pollutants, error)
+        rows = []
+        for sources in range(2, max_sources + 1):
+            _, _, shares, fit_error, replicates = self._pmf_solve(
+                values, weights, sources, 3, block_days, n_boot, seed
+            )
+            rows.append({
+                'sources': sources,
+                'Error': fit_error / (weights > 0).sum(),
+                'Stability': (np.abs(replicates - shares).max(axis=(1, 2)) < MAX_CHANGE).mean(),
+                'Lone Sources': ((shares >= LONE_SHARE).sum(axis=1) <= 1).sum(),
+            })
+        return pd.DataFrame(rows).set_index('sources')
+
+
+    # This method separates the pollution into sources (Positive Matrix Factorization, PMF). It
+    # assumes that what is measured is a sum: each source emits the pollutants in fixed
+    # proportions (its profile), and only its strength changes with the hour (its contribution)
+    # No source can be negative, and uncertain values count less. It returns:
+    #   - Shares: fraction of each pollutant that comes from each source, with confidence intervals
+    #   - Profiles: amount of each pollutant in the mean hour, in the units of the pollutant
+    #   - Contributions: strength of each source in each hour, 1 is its mean. Pass it as data to
+    #     pollution_rose, cycles, or stagnation to know where and when each source appears
+    #
+    # Pitfalls:
+    #   - The sources do not have names, they are pollutants that change together. Use their
+    #     pollutants, hours, and directions to interpret them
+    #   - The weather also makes pollutants change together, so a source can be a type of weather
+    #   - Ozone is left out because it is not emitted and NO removes it, which is not a sum
+    #   - NOx is left out because it is the sum of NO and NO2
+    #   - It assumes that the proportions do not change in the air, but NO turns into NO2. This can
+    #     separate fresh from old traffic emissions as if they were two sources
+    #   - Few pollutants can only separate few sources, see pmf_choice. Separating industry,
+    #     vehicles, or dust well needs the composition of the particles
+    #   - The uncertainty of the sensors is unknown, error is an assumption (15% of the value)
+    #     Repeat it with other values of error: the shares that change a lot are not reliable
+    #   - The shares also depend on how the baseline jumps are removed, mainly for SO2 and NO2
+    #   - The confidence intervals only cover the days sampled, not these assumptions
+    def pmf(self, sources=2, pollutants=PMF_COLUMNS, error=0.15, alpha=0.05, block_days=14, n_boot=100, seed=0):
+
+        # 1. Validate/lowercase the arguments
+        pollutants = self.validate_lower(pollutants)
+        if not 2 <= sources < len(pollutants):
+            raise ValueError("sources must be at least 2 and less than the number of pollutants")
+
+        # 2. Prepare the data and find the sources
+        values, weights, means = self._pmf_data(pollutants, error)
+        contributions, profiles, shares, fit_error, replicates = self._pmf_solve(
+            values, weights, sources, 5, block_days, n_boot, seed
+        )
+
+        # 3. Name the sources by their size and leave blank the hours that were not used
+        names = pd.Index([f'source_{j + 1}' for j in range(sources)], name='source')
+        contributions = pd.DataFrame(contributions, index=self.df.index, columns=names)
+        contributions[~weights.any(axis=1)] = np.nan
+        mean_contribution = contributions.mean()
+        contributions = contributions / mean_contribution
+        profiles = pd.DataFrame(profiles, index=names, columns=pollutants).mul(mean_contribution, axis=0) * means
+
+        # 4. Get the confidence intervals from the percentiles of the replicates, since the shares
+        #    cannot go below 0 or above 1
+        lower, upper = np.quantile(replicates, [alpha / 2, 1 - alpha / 2], axis=0)
+
+        return {
+            'Shares': pd.DataFrame(shares, index=names, columns=pollutants),
+            'CI Lower': pd.DataFrame(lower, index=names, columns=pollutants),
+            'CI Upper': pd.DataFrame(upper, index=names, columns=pollutants),
+            'Profiles': profiles,
+            'Contributions': contributions,
+            'Error': fit_error / (weights > 0).sum(),
         }
 
 

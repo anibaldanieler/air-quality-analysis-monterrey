@@ -444,5 +444,49 @@ class StationTest(unittest.TestCase):
         self.assertAlmostEqual(ratio[~after].median(), 1, delta=0.05)
 
 
+    def test_pmf_finds_planted_sources(self):
+        station = make_station(SAMPLE)
+        df = station.df
+        rng = np.random.default_rng(0)
+        columns = station.PMF_COLUMNS
+        # Two sources with their own strength, and the fraction of each pollutant they emit
+        strength = np.exp(rng.normal(0, 1, (len(df), 2)))
+        strength /= strength.mean(axis=0)
+        planted = np.array([[0.9, 0.8, 0.1, 0.4, 0.7], [0.1, 0.2, 0.9, 0.6, 0.3]])
+        df[columns] = strength @ planted * np.exp(rng.normal(0, 0.1, (len(df), 5))) * 10
+        df.loc[100:200, 'particulas_PM25'] = np.nan
+        df.loc[300:310, columns[:3]] = np.nan
+        df[['is_stuck', 'is_particle_conflict']] = False
+        station.spikes, station.baseline_jumps = station.spikes.iloc[:0], station.baseline_jumps.iloc[:0]
+
+        result = station.pmf(sources=2, n_boot=5)
+        shares, contributions = result['Shares'], result['Contributions']
+        np.testing.assert_allclose(shares.sum(), 1)
+        np.testing.assert_allclose(shares, planted, atol=0.15)
+        np.testing.assert_allclose(contributions.mean(), 1)
+        self.assertGreater(np.corrcoef(contributions['source_1'].fillna(1), strength[:, 0])[0, 1], 0.9)
+        # Profiles and contributions rebuild the data
+        rebuilt = contributions.to_numpy() @ result['Profiles'].to_numpy()
+        self.assertLess(np.nanmedian(np.abs(rebuilt / df[columns].to_numpy() - 1)), 0.15)
+        # Hours with too few pollutants are blank, and the other analyses accept the contributions
+        self.assertTrue(contributions.loc[300:310].isna().all(axis=None))
+        self.assertTrue(contributions.loc[100:200].notna().all(axis=None))
+        self.assertEqual(station.pollution_rose('source_1', data=contributions, n_boot=5)['Hours'].shape[1], 1)
+        with self.assertRaises(ValueError):
+            station.pollution_rose('source_1')
+
+    def test_level_baseline_removes_shifts_and_scales(self):
+        station = make_station(SAMPLE)
+        df = station.df
+        original = np.exp(np.random.default_rng(0).normal(0, 0.5, len(df)))
+        days = df['datetime']
+        values = original * np.where(days >= '2025-04-01', 2, 1) + np.where(days >= '2025-08-01', 3, 0)
+        df['ozono'] = values
+        dates = [pd.Timestamp('2025-04-01').date(), pd.Timestamp('2025-08-01').date()]
+        station.baseline_jumps = pd.DataFrame({'date': dates, 'variable': ['ozono'] * 2})
+        leveled = station._level_baseline('ozono')
+        self.assertLess(np.median(np.abs(leveled - original)), 0.1)
+
+
 if __name__ == '__main__':
     unittest.main()

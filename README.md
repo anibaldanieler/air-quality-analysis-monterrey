@@ -125,6 +125,11 @@ model = station.weather_model()
 leftover = model["Leftover"]
 station.pollution_rose(data=leftover)
 
+# Sources: pollutants that change together (PMF), and where each source comes from
+station.pmf_choice()  # helps to choose the number of sources
+pmf = station.pmf(sources=2)
+station.pollution_rose(["source_1", "source_2"], data=pmf["Contributions"])
+
 # Pollution rose with another estimate of where the air came from, e.g. a wind model. Here it
 # leaves out the hours after the wind sensor changed (see Known Data Issues)
 before = station.df["direccion_viento"].where(station.df["wind_direction_period"] == 0)
