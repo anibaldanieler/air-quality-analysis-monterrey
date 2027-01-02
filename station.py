@@ -2180,6 +2180,8 @@ class Station:
     #     times, and around 24 would be expected by chance
     #   - The limits are relative to each pollutant, so there are always some events. Look first at
     #     the ones with the highest times_expected and the most hours
+    #   - The dust events look reliable: the one of March 19, 2025 was found in five stations, each
+    #     one analyzed alone. The other types have not been checked like this
     #   - Events of different pollutants can overlap if they only share a few hours
     #   - In a test with 30 events added to 2025, it found 5 of 10 when the pollution was 1.5 times
     #     the normal, 9 of 10 when it was 2 times, and 10 of 10 when it was 3 times
@@ -2493,12 +2495,16 @@ class Station:
     #     separate fresh from old traffic emissions as if they were two sources
     #   - Few pollutants can only separate few sources, see pmf_choice. Separating industry,
     #     vehicles, or dust well needs the composition of the particles
+    #   - The best number of sources depends on the station. With the data since 2021, 3 sources
+    #     change less between years in San Pedro and Obispado, and 2 in the other five stations
+    #   - Leave out the years with bad sensors. With the full record (since 2014) the sources were
+    #     much less stable in most stations than with the data since 2021
     #   - The uncertainty of the sensors is unknown, error is an assumption (15% of the value)
     #     Repeat it with other values of error: the shares that change a lot are not reliable
     #   - The sudden changes of the sensors (see baseline_jumps) are not corrected, and can be
     #     confused with changes of the sources
     #   - The confidence intervals only cover the days sampled, not these assumptions
-    def pmf(self, sources=3, pollutants=PMF_COLUMNS, error=0.15, alpha=0.05, block_days=14, n_boot=100, seed=0):
+    def pmf(self, sources=2, pollutants=PMF_COLUMNS, error=0.15, alpha=0.05, block_days=14, n_boot=100, seed=0):
 
         # 1. Validate/lowercase the arguments
         pollutants = self.validate_lower(pollutants)
