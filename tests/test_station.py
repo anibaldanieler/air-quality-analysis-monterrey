@@ -185,5 +185,52 @@ class StationTest(unittest.TestCase):
                 self.station.pollution_rose('ozono', **bad)
 
 
+    # Builds a station whose direction has no jump, then turns it by each angle from each date on
+    def station_with_turns(self, *turns, missing=None):
+        raw = self.raw.copy()
+        before = raw['datetime'] < '2025-09-24 12:00'
+        raw.loc[before, 'direccion_viento'] = (raw['direccion_viento'] - 110) % 360
+        for date, angle in turns:
+            after = raw['datetime'] >= date
+            raw.loc[after, 'direccion_viento'] = (raw['direccion_viento'] + angle) % 360
+        if missing is not None:
+            raw.loc[raw['datetime'].between(*missing), 'direccion_viento'] = np.nan
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'data.csv'
+            raw.to_csv(path, index=False)
+            return make_station(path)
+
+    def test_wind_check_finds_the_2025_jump_without_changing_values(self):
+        with self.assertWarns(UserWarning):
+            station = make_station(SAMPLE)
+        jumps = station.wind_direction_jumps
+        self.assertEqual(list(jumps['datetime']), [pd.Timestamp('2025-09-24 12:00')])
+        self.assertAlmostEqual(jumps['rotation'].item(), -110, delta=10)
+        period = station.df.set_index('datetime')['wind_direction_period']
+        self.assertEqual(period['2025-09-24 11:00:00'], 0)
+        self.assertEqual(period['2025-09-24 12:00:00'], 1)
+        merged = station.df.merge(self.raw, on='datetime', suffixes=('', '_raw')).dropna(subset=['direccion_viento'])
+        np.testing.assert_array_equal(merged['direccion_viento'], merged['direccion_viento_raw'])
+
+    def test_wind_check_accepts_natural_changes(self):
+        station = self.station_with_turns()
+        self.assertEqual(len(station.wind_direction_jumps), 0)
+        self.assertEqual(station.wind_direction_jumps['datetime'].dtype, station.df['datetime'].dtype)
+        self.assertTrue((station.df['wind_direction_period'] == 0).all())
+
+    def test_wind_check_finds_several_jumps(self):
+        station = self.station_with_turns(('2025-04-10 09:00', 90), ('2025-07-20 15:00', -120))
+        jumps = station.wind_direction_jumps
+        self.assertEqual(len(jumps), 2)
+        np.testing.assert_allclose(jumps['rotation'], [90, -120], atol=20)
+        self.assertEqual(sorted(station.df['wind_direction_period'].unique()), [0, 1, 2])
+
+    def test_wind_check_finds_a_jump_after_missing_data(self):
+        station = self.station_with_turns(('2025-06-15', 90), missing=('2025-06-01', '2025-06-15'))
+        jumps = station.wind_direction_jumps
+        self.assertEqual(len(jumps), 1)
+        self.assertTrue(pd.Timestamp('2025-05-31') <= jumps['datetime'].item() <= pd.Timestamp('2025-06-16'))
+
+
 if __name__ == '__main__':
     unittest.main()

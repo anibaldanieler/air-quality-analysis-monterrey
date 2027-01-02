@@ -2,6 +2,7 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import scipy as sp
+import warnings
 from collections import namedtuple
 import pvlib
 
@@ -35,6 +36,7 @@ class Station:
         self._in_range()
         self._solar_processing()
         self._wind_processing()
+        self._wind_direction_check()
 
     # ————————————————————————— HELPER METHODS BEGIN HERE ——————————————————————————————————————————
 
@@ -228,6 +230,153 @@ class Station:
         # Turn the speed and direction to NaNs
         self.df.loc[is_sentinel, 'velocidad_viento'] = pd.NA
         self.df.loc[is_sentinel, 'direccion_viento'] = pd.NA
+
+
+    # This method looks for dates when the wind direction sensor seems to have been turned or
+    # reinstalled. Direction changes naturally with the hour and the season, so for each day it
+    # compares the typical direction at each hour of the day over the window before with the
+    # window after:
+    #   - Rotation: the angle that best turns the pattern before into the pattern after
+    #   - Coherence: how well that single angle explains the change at every hour of the day, from
+    #     0 to 1. A turned sensor shifts every hour by the same angle, the weather rarely does
+    #
+    # It only flags, the measured values are not changed. It saves the jumps it finds in
+    # wind_direction_jumps and adds a wind_direction_period column (0 before the first jump, 1
+    # after it, and so on), then calls correct_wind_direction.
+    #
+    # The limits come from the 2025 data of station 148, where the direction drifts by up to 30
+    # degrees between windows without a jump. They should be checked again with more stations.
+    #
+    # Pitfalls:
+    #   - It cannot tell which period is correct, or notice a sensor that was always misaligned
+    #   - Small turns (under min_rotation) and slow drifts are not detected
+    #   - Jumps in the first or last window_days of the record are not detected
+    #   - Two jumps less than window_days apart are reported as one, or missed if they cancel out
+    #   - A lasting change in the weather could look like a jump, so confirm it with other stations
+    def _wind_direction_check(self, window_days=30, min_rotation=45, min_coherence=0.8, min_days=10):
+
+        # 1. Turn each direction into a unit vector (as a complex number, so that angles can be
+        #    compared by multiplying) and arrange them as days (rows) by hour of the day (columns)
+        direction = self.df['direccion_viento'].to_numpy(dtype=float)
+        vectors = np.exp(1j * np.radians(direction)).reshape(-1, 24)
+        valid = ~np.isnan(direction).reshape(-1, 24)
+        vectors = np.where(valid, vectors, 0)
+        n_days = len(vectors)
+
+        # 2. Get the mean vector of each hour of the day over the windows before and after each
+        #    candidate day, using running totals to avoid adding up every window again
+        totals = np.vstack([np.zeros(24), vectors.cumsum(axis=0)])
+        hours = np.vstack([np.zeros(24), valid.cumsum(axis=0)])
+        days = np.arange(window_days, n_days - window_days + 1)
+        hours_before = hours[days] - hours[days - window_days]
+        hours_after = hours[days + window_days] - hours[days]
+        before = (totals[days] - totals[days - window_days]) / np.maximum(hours_before, 1)
+        after = (totals[days + window_days] - totals[days]) / np.maximum(hours_after, 1)
+
+        # 3. Get the rotation and the coherence of each candidate day
+        change = (before.conj() * after).sum(axis=1)
+        size = np.sqrt((np.abs(before) ** 2).sum(axis=1) * (np.abs(after) ** 2).sum(axis=1))
+        rotation = np.degrees(np.angle(change))
+        coherence = np.abs(change) / np.maximum(size, 1e-12)
+
+        # 4. Keep the days that pass both limits and have enough data on each side
+        enough = np.minimum(hours_before.sum(axis=1), hours_after.sum(axis=1)) >= min_days * 24
+        candidate = enough & (np.abs(rotation) >= min_rotation) & (coherence >= min_coherence)
+
+        # 5. The days around a jump also pass, so take the one where the patterns match the least,
+        #    discard its surroundings, and repeat until there are no candidates left
+        match = np.where(candidate, coherence * np.cos(np.radians(rotation)), np.inf)
+        jumps = []
+        while np.isfinite(match).any():
+            k = np.argmin(match)
+            jumps.append({
+                'datetime': self.df['datetime'].iloc[self._jump_hour(vectors, days[k], window_days)],
+                'rotation': rotation[k],
+                'coherence': coherence[k],
+            })
+            match[np.abs(days - days[k]) < window_days] = np.inf
+
+        # 6. Save the jumps in order and number the periods between them
+        jumps = pd.DataFrame(jumps, columns=['datetime', 'rotation', 'coherence'])
+        jumps = jumps.astype({'datetime': self.df['datetime'].dtype, 'rotation': float, 'coherence': float})
+        self.wind_direction_jumps = jumps.sort_values('datetime', ignore_index=True)
+        self.df['wind_direction_period'] = np.searchsorted(
+            self.wind_direction_jumps['datetime'].to_numpy(), self.df['datetime'].to_numpy(), side='right'
+        )
+
+        # 7. Warn the user and call the correction
+        if len(self.wind_direction_jumps) > 0:
+            dates = ', '.join(f"{jump.datetime:%Y-%m-%d %H:%M} ({jump.rotation:+.0f} degrees)"
+                              for jump in self.wind_direction_jumps.itertuples())
+            warnings.warn(f"Station {self.station_number}: the wind direction sensor may have been turned on "
+                          f"{dates}. The values were not corrected, do not mix periods "
+                          f"(see wind_direction_period)")
+            self.correct_wind_direction()
+
+
+    # This helper narrows a jump from the day to the hour. It scores how much better each hour
+    # near the jump fits the pattern after it than the pattern before it, and returns the row
+    # that best separates both (the first hour of the new period)
+    @staticmethod
+    def _jump_hour(vectors, day, window_days, margin=3):
+
+        # 1. Get both patterns without the days next to the jump, which can belong to either
+        before = vectors[day - window_days:day - margin].sum(axis=0)
+        after = vectors[day + margin:day + window_days].sum(axis=0)
+        pattern_change = after / max(np.abs(after).max(), 1e-12) - before / max(np.abs(before).max(), 1e-12)
+
+        # 2. Score the hours around the jump: positive fits after, negative fits before
+        scores = (vectors[day - margin:day + margin].conj() * pattern_change).real.reshape(-1)
+
+        # 3. The best split has the lowest total before it
+        split = np.argmin(np.concatenate([[0], scores.cumsum()]))
+        return (day - margin) * 24 + split
+
+
+    # PENDING: this method is called when _wind_direction_check finds a jump, but it does not
+    # change anything yet. It will estimate how far each period is from the true direction and
+    # correct it. A Station cannot see other stations, so the future City layer will call it
+    # again with the information it needs:
+    #   - neighbors: surrounding Station objects that cover the same dates
+    #   - terrain: elevation model of the area (e.g. INEGI)
+    #   - wind_model: function that returns the expected hourly direction at this station
+    #
+    # The sensor was turned by a fixed angle, so the goal is ONE angle per period, estimated from
+    # many days. Replacing each hour with the model's direction would hide the real measurements.
+    def correct_wind_direction(self, neighbors=None, terrain=None, wind_model=None):
+
+        # ———————————————————————————— Evidence from Neighbors —————————————————————————————
+        # TODO 1. Check each neighbor for jumps on the same date
+        #       -> if several jump together, it may be the weather or a network-wide change, stop
+        # TODO 2. For each neighbor without jumps, get the usual angle between it and this station
+        #       by hour of the day, in each period
+        #       -> do not expect equal directions, the mountains make them differ
+        #       -> other years show which period has the usual relationship
+
+        # ———————————————————————————— Evidence from Wind Model ————————————————————————————
+        # TODO 3. Run the wind model over the terrain for many days of each period
+        #       -> boundary condition: hourly regional winds from a reanalysis (e.g. ERA5) at the
+        #          edges of the area, for the same hours being modeled
+        #       -> the previous day is only the warm-up (initial condition), if the model needs
+        #          one. As a boundary condition it would miss fronts and changes in the weather
+        #       -> never feed this station's direction to the model, it is what is being tested
+        #       -> start with a simple terrain model (e.g. WindNinja) before a full one (e.g. WRF)
+        # TODO 4. Validate the model at the neighbors first
+        #       -> if it cannot reproduce trusted stations, do not use it here
+
+        # ———————————————————————————— Offset for Each Period ——————————————————————————————
+        # TODO 5. For each period, get the circular mean of (measured - expected) direction
+        #       -> use hours with steady, stronger wind, light winds are mostly local
+        #       -> get its confidence interval with the block bootstrap (_draw_blocks)
+        # TODO 6. Decide
+        #       -> the offsets of two periods should differ by the rotation that was detected
+        #       -> neighbors and model should agree within their confidence intervals
+        #       -> otherwise leave the values as they are and report why
+
+        # ———————————————————————————————————— Correct —————————————————————————————————————
+        # TODO 7. Keep the measured values in a new column, subtract each period's offset from
+        #       direccion_viento (modulo 360), and save the offsets and their uncertainty
+        return
 
 
     # ———————————————————————— CLEANING METHODS FINISH HERE ————————————————————————————————————————

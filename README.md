@@ -9,6 +9,8 @@ This project analyzes a decade of hourly meteorological and air-pollutant measur
 
 * Solar-geometry-based anomaly detection — uses astronomical sun-position calculations (via pvlib) to identify and correct implausible daytime zero-readings in solar radiation, accounting for the station's mountainous surroundings.
 
+* Wind sensor check — detects dates when the wind direction sensor seems to have been turned or reinstalled, by comparing the typical direction at each hour of the day before and after each date. It flags the jumps in `station.wind_direction_jumps` and the `wind_direction_period` column. Correcting them with neighboring stations, terrain, and a wind model is pending.
+
 * Automated data-quality auditing — classifies each variable's missingness (station-wide outages vs. sensor-specific faults), measures outage duration and severity, and reports data completeness so downstream analyses rest on a known foundation.
 
 * Flexible statistical profiling — computes hourly, weekly, and seasonal statistical summaries (mean, median, spread, and distribution shape) through a single parameterized interface, with correct circular-statistics handling for wind direction.
@@ -98,7 +100,7 @@ rose = station.pollution_rose(data=anomalies)
 
 # Same analysis with another estimate of where the air came from, e.g. a wind model. Here it
 # leaves out the hours after the wind sensor changed (see Known Data Issues)
-before = station.df["direccion_viento"].where(station.df["datetime"] < "2025-09-24 12:00")
+before = station.df["direccion_viento"].where(station.df["wind_direction_period"] == 0)
 rose_before = station.pollution_rose(data=anomalies, direction=before)
 ```
 
@@ -113,7 +115,7 @@ An anomaly is how far a measurement is from normal for its hour and time of year
 * **The edges of the record are less reliable,** because their normal comes from one side only.
 
 ## Known Data Issues
-* **The wind direction of station 148 jumps on September 24, 2025,** between 11:00 and 12:00. The typical afternoon direction goes from about 196° to about 87° and stays there until the end of the year, at every hour of the day. Turning one period by about 110° makes it match the other, which suggests that the sensor was turned or reinstalled. It is not known which period is correct, so the data is not corrected. Until this is resolved, do not combine both periods in any wind-direction analysis (`wind_rose`, `circular_direction`, `pollution_rose`), and do not read the angles as true compass directions.
+* **The wind direction of station 148 jumps on September 24, 2025,** between 11:00 and 12:00. The typical afternoon direction goes from about 196° to about 87° and stays there until the end of the year, at every hour of the day. Turning one period by about 110° makes it match the other, which suggests that the sensor was turned or reinstalled. The cleaning pipeline detects it and gives a warning. It is not known which period is correct, so the data is not corrected. Until this is resolved, do not combine both periods in any wind-direction analysis (`wind_rose`, `circular_direction`, `pollution_rose`), and do not read the angles as true compass directions.
 
 ## Background
 The Monterrey metropolitan area sits in a basin ringed by the Sierra Madre Oriental, a setting that traps pollutants under thermal inversions and gives its air quality a strong dependence on terrain and wind. This project began as a way to apply data science and machine learning to environmental monitoring in my hometown, turning a large, messy public dataset into reliable, interpretable insights about local air quality.
