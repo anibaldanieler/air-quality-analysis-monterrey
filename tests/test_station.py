@@ -69,5 +69,41 @@ class StationTest(unittest.TestCase):
             np.testing.assert_array_equal(np.diag(result[key]), 0.0)
 
 
+    def test_bootstrap_matches_resampling_by_hand(self):
+        rng = np.random.default_rng(1)
+        x = rng.integers(0, 20, 300).astype(float)  # includes ties
+        y = x + rng.normal(0, 10, 300)
+        x[5] = np.nan
+        drawn = rng.integers(0, 300, size=(5, 300))
+        counts = np.array([np.bincount(d, minlength=300) for d in drawn]).astype(float)
+        for method in ('spearman', 'pearson'):
+            fast = Station._bootstrap_correlations(x, y, counts, method)
+            by_hand = [pd.Series(x[d]).corr(pd.Series(y[d]), method=method) for d in drawn]
+            np.testing.assert_allclose(fast, by_hand)
+
+    def test_tier_2_matches_tier_1_layout(self):
+        cols = ['temperatura', 'humedad_relativa', 'velocidad_viento']
+        tier_1 = self.station.tier_1_correlation(cols, cols)
+        tier_2 = self.station.tier_2_correlation(cols, cols, n_boot=50)
+        for key in tier_1:
+            self.assertEqual(tier_2[key].shape, tier_1[key].shape)
+        np.testing.assert_allclose(tier_2['Correlations'], tier_1['Correlations'])
+        for key, table in tier_2.items():
+            np.testing.assert_array_equal(table, table.T, err_msg=key)
+        self.assertTrue((tier_2['CI Lower'] <= tier_2['Correlations']).all(axis=None))
+        self.assertTrue((tier_2['CI Upper'] >= tier_2['Correlations']).all(axis=None))
+
+    def test_tier_2_is_reproducible(self):
+        args = (['particulas_PM10'], ['temperatura'])
+        first = self.station.tier_2_correlation(*args, n_boot=50, seed=3)
+        second = self.station.tier_2_correlation(*args, n_boot=50, seed=3)
+        pd.testing.assert_frame_equal(first['Raw p-values'], second['Raw p-values'])
+
+    def test_tier_2_rejects_bad_arguments(self):
+        for bad in ({'method': 'kendall'}, {'block_days': 0}, {'block_days': 365}, {'n_boot': 1}):
+            with self.assertRaises(ValueError):
+                self.station.tier_2_correlation(**bad)
+
+
 if __name__ == '__main__':
     unittest.main()

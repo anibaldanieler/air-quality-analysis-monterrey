@@ -566,4 +566,159 @@ class Station:
             }
 
 
+    # This helper computes the correlation between x and y once per bootstrap replicate. Each row
+    # of counts says how many times every hour was drawn in that replicate. Counting the draws
+    # gives the same answer as building each resampled dataset, but it is much faster
+    @staticmethod
+    def _bootstrap_correlations(x, y, counts, method):
+
+        # 1. Keep the pairwise-complete rows
+        valid = ~(np.isnan(x) | np.isnan(y))
+        x, y, counts = x[valid], y[valid], counts[:, valid]
+
+        # 2. Number the distinct values in increasing order (ties share the same number)
+        x_values, x_codes = np.unique(x, return_inverse=True)
+        y_values, y_codes = np.unique(y, return_inverse=True)
+
+        results = np.full(len(counts), np.nan)
+        for k, w in enumerate(counts):
+            a, b = x, y
+
+            # 3. Spearman is the correlation of the ranks, so rank again within each replicate
+            #    (tied values get their average rank)
+            if method == 'spearman':
+                x_totals = np.bincount(x_codes, weights=w, minlength=len(x_values))
+                y_totals = np.bincount(y_codes, weights=w, minlength=len(y_values))
+                a = (np.cumsum(x_totals) - x_totals / 2)[x_codes]
+                b = (np.cumsum(y_totals) - y_totals / 2)[y_codes]
+
+            # 4. Correlation where each hour counts as many times as it was drawn
+            n = w.sum()
+            if n == 0:
+                continue
+            a = a - (w @ a) / n
+            b = b - (w @ b) / n
+            spread = np.sqrt((w @ a ** 2) * (w @ b ** 2))
+
+            # A replicate where a variable never changes has no correlation, leave it as NaN
+            if spread > 0:
+                results[k] = (w @ (a * b)) / spread
+
+        return results
+
+
+    # This method computes the correlation coefficients and measures their significance with a
+    # block bootstrap: it redraws the record in blocks of consecutive days, many times over, and
+    # looks at how much each correlation changes. Hours within a block stay together, so the
+    # autocorrelation up to the block length is preserved instead of approximated by a formula.
+    # It returns the same matrices as tier_1_correlation plus the standard errors and the
+    # (1 - alpha) confidence intervals, which are per pair and not corrected for multiple
+    # comparisons. This is a Tier 2 validation of the Tier 1 approximation.
+    def tier_2_correlation(self, cols_a=LINEAR_METEOROLOGICAL_COLUMNS, cols_b=LINEAR_METEOROLOGICAL_COLUMNS,
+                           method='spearman', alpha=0.05, block_days=14, n_boot=1000, seed=0):
+
+        # 0. Validate/lowercase the arguments like tier_1_correlation does
+        cols_a = self.validate_lower(cols_a)
+        cols_b = self.validate_lower(cols_b)
+        method = method.lower()
+        if method not in ('spearman', 'pearson'):
+            raise ValueError(f"Unknown method: {method}, choose either 'spearman' or 'pearson'")
+
+        n_days = len(self.df) // 24
+        if not 1 <= block_days <= n_days // 2:
+            raise ValueError(f"block_days must be between 1 and {n_days // 2}")
+        if n_boot < 2:
+            raise ValueError("n_boot must be at least 2")
+
+        # ———————————————————————————————— Block Resampling ————————————————————————————————
+        # 1. For each replicate, draw random starting days and take block_days consecutive days
+        #    from each one until the original length is reached
+        #       -> blocks start at midnight, so every hour of the day stays equally represented
+        #       -> blocks that run past the last day wrap around to the first one
+        #       -> every variable shares the same draws, so pairs stay aligned in time
+        rng = np.random.default_rng(seed)
+        n_blocks = int(np.ceil(n_days / block_days))
+        starts = rng.integers(0, n_days, size=(n_boot, n_blocks))
+        days = (starts[:, :, None] + np.arange(block_days)) % n_days
+        days = days.reshape(n_boot, -1)[:, :n_days]
+
+        # 2. Count how many times each day was drawn, and give that count to its 24 hours
+        day_counts = np.array([np.bincount(d, minlength=n_days) for d in days])
+        counts = np.repeat(day_counts, 24, axis=1).astype(float)
+
+        # ———————————————————————————— Statistics for Each Pair ————————————————————————————
+        corr_df, se_df, lower_df, upper_df, raw_p_value_df, adjusted_p_df = [
+            pd.DataFrame(np.nan, index=cols_a, columns=cols_b, dtype=float) for _ in range(6)
+        ]
+        # The blocks are the independent pieces of information, so use a t-distribution with
+        # (n_blocks - 1) df to account for having only a few of them
+        t_critical = sp.stats.t.ppf(1 - alpha / 2, n_blocks - 1)
+        unique_pairs = []
+
+        for i, a in enumerate(cols_a):
+            for j, b in enumerate(cols_b):
+
+                # Skip the repeated half if the matrix is symmetric
+                if cols_a == cols_b and j < i:
+                    continue
+
+                r = self.df[a].corr(self.df[b], method=method)
+
+                if a == b or np.isclose(abs(r), 1):
+                    # A perfect correlation does not vary between replicates
+                    se, lower, upper, p = 0.0, r, r, 0.0
+                else:
+                    # 3. Get the correlation in every replicate
+                    replicates = self._bootstrap_correlations(
+                        self.df[a].to_numpy(dtype=float), self.df[b].to_numpy(dtype=float),
+                        counts, method
+                    )
+                    se = np.nanstd(replicates, ddof=1)
+
+                    # 4. Use the Fisher transformation, z = arctanh(r), because z is close to
+                    #    normally distributed and keeps the interval between -1 and 1
+                    z = np.arctanh(r)
+                    z_se = np.nanstd(np.arctanh(np.clip(replicates, -1 + 1e-12, 1 - 1e-12)), ddof=1)
+                    lower = np.tanh(z - t_critical * z_se)
+                    upper = np.tanh(z + t_critical * z_se)
+
+                    # 5. Two-sided p-value: how many standard errors is z away from zero?
+                    p = 2 * sp.stats.t.sf(abs(z) / z_se, n_blocks - 1)
+
+                # 6. Store the results, in both halves if the matrix is symmetric
+                cells = [(a, b), (b, a)] if cols_a == cols_b else [(a, b)]
+                for cell in cells:
+                    corr_df.loc[cell] = r
+                    se_df.loc[cell] = se
+                    lower_df.loc[cell] = lower
+                    upper_df.loc[cell] = upper
+                    raw_p_value_df.loc[cell] = p
+
+                # A variable against itself is not a test, so it is left out of the correction
+                if a == b:
+                    adjusted_p_df.loc[a, b] = 0.0
+                elif not np.isnan(p):
+                    unique_pairs.append((cells, p))
+
+        # ————————————————————————— Multiple-Comparison Correction —————————————————————————
+        # 7. Apply the same Benjamini-Yekutieli correction as tier_1_correlation, counting each
+        #    unique pair once
+        if unique_pairs:
+            adjusted = sp.stats.false_discovery_control([p for _, p in unique_pairs], method='by')
+            for (cells, _), p_adj in zip(unique_pairs, adjusted):
+                for cell in cells:
+                    adjusted_p_df.loc[cell] = p_adj
+
+        # ————————————————————————————————————— Return —————————————————————————————————————
+        return {
+            "Correlations": corr_df,
+            "Standard Errors": se_df,
+            "CI Lower": lower_df,
+            "CI Upper": upper_df,
+            "Raw p-values": raw_p_value_df,
+            "Adjusted p-values": adjusted_p_df,
+            "Significance Mask": adjusted_p_df < alpha
+            }
+
+
     # ————————————————————————— ANALYSIS METHODS FINISH HERE ————————————————————————————————————————

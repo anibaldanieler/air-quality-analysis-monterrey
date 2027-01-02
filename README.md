@@ -21,7 +21,7 @@ This project analyzes a decade of hourly meteorological and air-pollutant measur
 
 ## Roadmap
 ### In Progress
-* Correlation analysis with autocorrelation-corrected significance testing (parametric effective-sample-size approach, with a block-bootstrap validation method to follow)
+* Correlation analysis with autocorrelation-corrected significance testing (parametric effective-sample-size approach, validated with a block bootstrap)
 * Migration of all analyses into the unified Station class interface
 
 ### Near-Term
@@ -84,6 +84,11 @@ rose = station.wind_rose(sectors=16, speed_bands=4)
 
 # Circular statistics for wind direction
 direction = station.circular_direction("time")
+
+# Correlations: quick significance estimate (Tier 1) and block-bootstrap validation (Tier 2)
+pairs = (station.POLLUTANT_COLUMNS, station.LINEAR_METEOROLOGICAL_COLUMNS)
+quick = station.tier_1_correlation(*pairs)
+validated = station.tier_2_correlation(*pairs, block_days=14)
 ```
 
 ## Background
