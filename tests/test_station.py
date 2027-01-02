@@ -139,5 +139,51 @@ class StationTest(unittest.TestCase):
             self.station.tier_1_correlation(*pair, data=data.iloc[1:])
 
 
+    def test_pollution_rose_matches_calculation_by_hand(self):
+        df = self.station.df
+        result = self.station.pollution_rose('ozono', n_boot=20)
+        south = df[(df['direccion_viento'] >= 157.5) & (df['direccion_viento'] < 202.5)]['ozono'].dropna()
+        north = df[(df['direccion_viento'] >= 337.5) | (df['direccion_viento'] < 22.5)]['ozono'].dropna()
+        threshold = np.percentile(df.loc[df['direccion_viento'].notna(), 'ozono'].dropna(), 90)
+        for angle, values in ((180.0, south), (0.0, north)):
+            self.assertEqual(result['Hours'].loc[angle, 'ozono'], len(values))
+            self.assertAlmostEqual(result['Rose']['Mean'].loc[angle, 'ozono'], values.mean())
+            self.assertAlmostEqual(result['CPF']['CPF'].loc[angle, 'ozono'], (values > threshold).mean())
+
+    def test_pollution_rose_uses_the_wind_rose_sectors(self):
+        data = self.station.df.assign(ozono=1.0)
+        # wind_rose also needs a wind speed, so leave out the hours without one
+        direction = data['direccion_viento'].where(data['velocidad_viento'].notna())
+        hours = self.station.pollution_rose('ozono', sectors=16, n_boot=2, data=data, direction=direction)['Hours']['ozono']
+        counts = self.station.wind_rose(sectors=16, speed_bands=None)['grid_counts']
+        np.testing.assert_array_equal(hours, counts['counts'])
+        np.testing.assert_array_equal(hours.index, counts['center_angle'])
+
+    def test_pollution_rose_finds_a_planted_source_in_given_direction(self):
+        rng = np.random.default_rng(0)
+        df = self.station.df
+        direction = pd.Series(rng.uniform(0, 360, len(df)), index=df.index)
+        from_east = direction.between(67.5, 112.5)
+        data = pd.DataFrame({'ozono': rng.normal(size=len(df)) + from_east})
+        result = self.station.pollution_rose('ozono', n_boot=200, data=data, direction=direction)
+        for statistic, table in (('Mean', result['Rose']), ('CPF', result['CPF'])):
+            self.assertEqual(table[statistic]['ozono'].idxmax(), 90.0)
+            self.assertTrue(table['Significance Mask'].loc[90.0, 'ozono'])
+
+    def test_pollution_rose_leaves_small_sectors_blank(self):
+        direction = pd.Series(90.0, index=self.station.df.index)
+        direction.iloc[:50] = 270.0
+        result = self.station.pollution_rose('ozono', n_boot=20, direction=direction)
+        self.assertTrue(np.isnan(result['Rose']['Mean'].loc[270.0, 'ozono']))
+        self.assertFalse(result['Rose']['Significance Mask'].loc[270.0, 'ozono'])
+
+    def test_pollution_rose_rejects_bad_arguments(self):
+        direction = self.station.df['direccion_viento']
+        for bad in ({'direction': direction.iloc[1:]}, {'direction': direction + 360},
+                    {'percentile': 100}, {'sectors': 1}):
+            with self.assertRaises(ValueError):
+                self.station.pollution_rose('ozono', **bad)
+
+
 if __name__ == '__main__':
     unittest.main()

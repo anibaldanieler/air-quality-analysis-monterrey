@@ -91,8 +91,8 @@ class Station:
         return entries
 
 
-    # Chooses the data for the correlations: the cleaned data or an aligned table like anomalies
-    def _correlation_data(self, data):
+    # Chooses the data for an analysis: the cleaned data or an aligned table like anomalies
+    def _analysis_data(self, data):
         if data is None:
             return self.df
         if not data.index.equals(self.df.index):
@@ -500,7 +500,7 @@ class Station:
         method = method.lower()
 
         # 0b. Use the cleaned data unless other data is given, like the output of anomalies
-        df = self._correlation_data(data)
+        df = self._analysis_data(data)
 
         # ———————————————————————————— Correlation Coefficients ————————————————————————————
 
@@ -626,6 +626,28 @@ class Station:
             }
 
 
+    # This helper draws the block bootstrap replicates. For each one it picks random starting days
+    # and takes block_days consecutive days from each until the original length is reached. It
+    # returns how many times each day was drawn (replicates x days)
+    #   -> blocks start at midnight, so every hour of the day stays equally represented
+    #   -> blocks that run past the last day wrap around to the first one
+    #   -> stations covering the same dates get the same draws if they use the same seed, which
+    #      keeps them aligned in time for multi-station analyses
+    @staticmethod
+    def _draw_blocks(n_days, block_days, n_boot, seed):
+        if not 1 <= block_days <= n_days // 2:
+            raise ValueError(f"block_days must be between 1 and {n_days // 2}")
+        if n_boot < 2:
+            raise ValueError("n_boot must be at least 2")
+
+        rng = np.random.default_rng(seed)
+        n_blocks = int(np.ceil(n_days / block_days))
+        starts = rng.integers(0, n_days, size=(n_boot, n_blocks))
+        days = (starts[:, :, None] + np.arange(block_days)) % n_days
+        days = days.reshape(n_boot, -1)[:, :n_days]
+        return np.array([np.bincount(d, minlength=n_days) for d in days])
+
+
     # This helper computes the correlation between x and y once per bootstrap replicate. Each row
     # of counts says how many times every hour was drawn in that replicate. Counting the draws
     # gives the same answer as building each resampled dataset, but it is much faster
@@ -685,28 +707,17 @@ class Station:
             raise ValueError(f"Unknown method: {method}, choose either 'spearman' or 'pearson'")
 
         # 0b. Use the cleaned data unless other data is given, like the output of anomalies
-        df = self._correlation_data(data)
+        df = self._analysis_data(data)
 
         n_days = len(df) // 24
-        if not 1 <= block_days <= n_days // 2:
-            raise ValueError(f"block_days must be between 1 and {n_days // 2}")
-        if n_boot < 2:
-            raise ValueError("n_boot must be at least 2")
 
         # ———————————————————————————————— Block Resampling ————————————————————————————————
-        # 1. For each replicate, draw random starting days and take block_days consecutive days
-        #    from each one until the original length is reached
-        #       -> blocks start at midnight, so every hour of the day stays equally represented
-        #       -> blocks that run past the last day wrap around to the first one
-        #       -> every variable shares the same draws, so pairs stay aligned in time
-        rng = np.random.default_rng(seed)
+        # 1. Count how many times each day was drawn in each replicate (every variable shares the
+        #    same draws, so pairs stay aligned in time)
+        day_counts = self._draw_blocks(n_days, block_days, n_boot, seed)
         n_blocks = int(np.ceil(n_days / block_days))
-        starts = rng.integers(0, n_days, size=(n_boot, n_blocks))
-        days = (starts[:, :, None] + np.arange(block_days)) % n_days
-        days = days.reshape(n_boot, -1)[:, :n_days]
 
-        # 2. Count how many times each day was drawn, and give that count to its 24 hours
-        day_counts = np.array([np.bincount(d, minlength=n_days) for d in days])
+        # 2. Give each day's count to its 24 hours
         counts = np.repeat(day_counts, 24, axis=1).astype(float)
 
         # ———————————————————————————— Statistics for Each Pair ————————————————————————————
@@ -781,6 +792,161 @@ class Station:
             "Raw p-values": raw_p_value_df,
             "Adjusted p-values": adjusted_p_df,
             "Significance Mask": adjusted_p_df < alpha
+            }
+
+
+    # This helper gets the mean of the values in each sector and over all sectors, once per row of
+    # day_counts (how many times each day is counted). Hours without a value or a sector are
+    # left out
+    @staticmethod
+    def _sector_means(values, sector_idx, sectors, day_counts):
+
+        # 1. Mark the sector of each usable hour (hours x sectors)
+        valid = ~(np.isnan(values) | np.isnan(sector_idx))
+        in_sector = (sector_idx[:, None] == np.arange(sectors)) & valid[:, None]
+
+        # 2. Add up the values and the hours of each day, then of each replicate
+        sums = np.where(in_sector, values[:, None], 0.0).reshape(-1, 24, sectors).sum(axis=1)
+        hours = in_sector.reshape(-1, 24, sectors).sum(axis=1)
+        sums, hours = day_counts @ sums, day_counts @ hours
+
+        # 3. A sector that was never drawn has no mean, leave it as NaN
+        with np.errstate(invalid='ignore', divide='ignore'):
+            return sums / hours, sums.sum(axis=1) / hours.sum(axis=1)
+
+
+    # This method finds which wind directions bring unusually high pollution. It computes two
+    # statistics for each sector and compares each one with its value over all directions:
+    #   - Pollution rose: the mean concentration when the wind comes from that sector
+    #   - CPF (conditional probability function): the fraction of the sector's hours that are
+    #     episodes, meaning above the given percentile of that pollutant
+    # Significance comes from the same block bootstrap as tier_2_correlation.
+    #
+    # The sectors start at North and go clockwise, like in wind_rose. Pass the output of anomalies
+    # as data to remove the daily and seasonal cycles. Pass direction to replace the direction
+    # measured at the station with a better estimate of where the air came from, like the output
+    # of a wind model that includes the mountains. It must be in degrees, pointing to where the
+    # air comes FROM, with the same rows as df and NaN where there is no usable direction.
+    #
+    # Every table has one row per sector (labeled by its center angle) and one column per
+    # pollutant. The station's location is also returned, so the angles of several stations can be
+    # projected on a map to look for the place where they cross.
+    #
+    # Pitfalls:
+    #   - It gives a direction, not a distance or a specific source
+    #   - A wind sensor that was turned or reinstalled mixes different directions in one sector, so
+    #     check that the prevailing direction does not jump (see the README for the 2025 sample)
+    #   - The measured direction is local, and the mountains can bend the wind before it arrives
+    #   - Calm hours have no direction and are left out, even though pollution can build up then
+    #   - A direction can stand for a type of weather (e.g. cold fronts) instead of a source
+    #   - The mean is sensitive to extreme values, so compare it with the CPF
+    #   - Sectors with few hours are unreliable, those under min_hours are left blank
+    def pollution_rose(self, pollutants=POLLUTANT_COLUMNS, sectors=8, percentile=90, alpha=0.05, min_hours=100,
+                       block_days=14, n_boot=1000, seed=0, data=None, direction=None):
+
+        # 0. Validate/lowercase the arguments
+        pollutants = self.validate_lower(pollutants)
+        df = self._analysis_data(data)
+        if sectors < 2:
+            raise ValueError("sectors must be at least 2")
+        if not 0 < percentile < 100:
+            raise ValueError("percentile must be between 0 and 100")
+
+        if direction is None:
+            direction = self.df['direccion_viento']
+        elif not direction.index.equals(self.df.index):
+            raise ValueError("direction must have the same rows as the station's df")
+        elif ((direction < 0) | (direction > 360)).any():
+            raise ValueError("direction must be in degrees between 0 and 360")
+
+        # 1. Assign each hour to a sector with the same wrap trick as wind_rose, hours without a
+        #    direction stay as NaN
+        sector_width = 360 / sectors
+        sector_idx = np.floor(((direction + sector_width / 2) % 360) / sector_width).to_numpy(dtype=float)
+
+        # 2. Draw the bootstrap replicates, and a single row that counts every day once to get the
+        #    observed statistics with the same helper
+        n_days = len(df) // 24
+        day_counts = self._draw_blocks(n_days, block_days, n_boot, seed)
+        n_blocks = int(np.ceil(n_days / block_days))
+        observed = np.ones((1, n_days))
+        t_critical = sp.stats.t.ppf(1 - alpha / 2, n_blocks - 1)
+
+        # 3. Create the empty tables
+        angles = pd.Index(np.arange(sectors) * sector_width, name='center_angle')
+        hours_df = pd.DataFrame(0, index=angles, columns=pollutants)
+        overall_df = pd.DataFrame(np.nan, index=['Mean', 'CPF', 'Episode Threshold'], columns=pollutants)
+        tables = {
+            statistic: {
+                name: pd.DataFrame(np.nan, index=angles, columns=pollutants, dtype=float)
+                for name in [statistic, 'CI Lower', 'CI Upper', 'Raw p-values', 'Adjusted p-values']
+            }
+            for statistic in ['Mean', 'CPF']
+        }
+
+        # ————————————————————————— Statistics for Each Pollutant ——————————————————————————
+        for pollutant in pollutants:
+            values = df[pollutant].to_numpy(dtype=float)
+            usable = ~(np.isnan(values) | np.isnan(sector_idx))
+            if not usable.any():
+                continue
+
+            # 4. Count the hours in each sector and find the ones with enough data
+            hours = np.bincount(sector_idx[usable].astype(int), minlength=sectors)
+            hours_df[pollutant] = hours
+            enough = hours >= min_hours
+
+            # 5. Mark the episodes: 1 above the threshold, 0 below it. The mean of these is the
+            #    fraction of hours that are episodes, so both statistics are means
+            threshold = np.percentile(values[usable], percentile)
+            episodes = np.where(usable, values > threshold, np.nan)
+            overall_df.loc['Episode Threshold', pollutant] = threshold
+
+            for statistic, x in [('Mean', values), ('CPF', episodes)]:
+
+                # 6. Get the observed statistics and their value in every replicate
+                sector_means, overall = self._sector_means(x, sector_idx, sectors, observed)
+                sector_reps, overall_reps = self._sector_means(x, sector_idx, sectors, day_counts)
+                sector_means, overall = sector_means[0], overall[0]
+                overall_df.loc[statistic, pollutant] = overall
+
+                # 7. Confidence interval of each sector (a fraction cannot leave the 0 to 1 range)
+                margin = t_critical * np.nanstd(sector_reps, axis=0, ddof=1)
+                lower, upper = sector_means - margin, sector_means + margin
+                if statistic == 'CPF':
+                    lower, upper = np.clip(lower, 0, 1), np.clip(upper, 0, 1)
+
+                # 8. Two-sided p-value: how many standard errors is the sector away from the
+                #    value over all directions?
+                difference = sector_means - overall
+                se = np.nanstd(sector_reps - overall_reps[:, None], axis=0, ddof=1)
+                with np.errstate(invalid='ignore', divide='ignore'):
+                    p = 2 * sp.stats.t.sf(np.abs(difference) / se, n_blocks - 1)
+
+                # 9. Store the results, leaving blank the sectors with too few hours
+                results = {statistic: sector_means, 'CI Lower': lower, 'CI Upper': upper, 'Raw p-values': p}
+                for name, result in results.items():
+                    tables[statistic][name][pollutant] = np.where(enough, result, np.nan)
+
+        # ————————————————————————— Multiple-Comparison Correction —————————————————————————
+        # 10. Apply the Benjamini-Yekutieli correction over all sectors and pollutants, separately
+        #     for each statistic
+        for table in tables.values():
+            p_series = table['Raw p-values'].stack()
+            if len(p_series) > 0:
+                adjusted = sp.stats.false_discovery_control(p_series.values, method='by')
+                for cell, p_adj in zip(p_series.index, adjusted):
+                    table['Adjusted p-values'].loc[cell] = p_adj
+            table['Significance Mask'] = table['Adjusted p-values'] < alpha
+
+        # ————————————————————————————————————— Return —————————————————————————————————————
+        return {
+            'Station': {'number': self.station_number, 'lat': self.lat, 'lon': self.lon, 'alt': self.alt},
+            'Sector Width': sector_width,
+            'Hours': hours_df,
+            'Overall': overall_df,
+            'Rose': tables['Mean'],
+            'CPF': tables['CPF'],
             }
 
 

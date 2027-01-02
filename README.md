@@ -26,7 +26,6 @@ This project analyzes a decade of hourly meteorological and air-pollutant measur
 
 ### Near-Term
 * Exceedance analysis against Mexican air-quality standards (NOM) — frequency, timing, and duration of pollution episodes
-* Pollutant concentration wind roses (direction-resolved concentrations) as a precursor to source identification
 * Time-series decomposition of seasonal and long-term trends across the full multi-year record
 
 ### Mid-Term
@@ -93,6 +92,14 @@ validated = station.tier_2_correlation(*pairs, block_days=14)
 # Same correlations after removing the usual daily and seasonal cycles
 anomalies = station.anomalies(window_days=30)
 corrected = station.tier_2_correlation(*pairs, data=anomalies)
+
+# Which wind directions bring unusually high pollution (pollution rose and CPF)
+rose = station.pollution_rose(data=anomalies)
+
+# Same analysis with another estimate of where the air came from, e.g. a wind model. Here it
+# leaves out the hours after the wind sensor changed (see Known Data Issues)
+before = station.df["direccion_viento"].where(station.df["datetime"] < "2025-09-24 12:00")
+rose_before = station.pollution_rose(data=anomalies, direction=before)
 ```
 
 ## Interpreting Anomalies
@@ -104,6 +111,9 @@ An anomaly is how far a measurement is from normal for its hour and time of year
 * **Weekends are not corrected.** In the 2025 sample, NOₓ is about 17% lower on weekends. This changes the correlations little (by 0.05 at most), but it can link two pollutants that share traffic as a source.
 * **Precipitation and solar radiation give weak anomalies,** because most hours are zero.
 * **The edges of the record are less reliable,** because their normal comes from one side only.
+
+## Known Data Issues
+* **The wind direction of station 148 jumps on September 24, 2025,** between 11:00 and 12:00. The typical afternoon direction goes from about 196° to about 87° and stays there until the end of the year, at every hour of the day. Turning one period by about 110° makes it match the other, which suggests that the sensor was turned or reinstalled. It is not known which period is correct, so the data is not corrected. Until this is resolved, do not combine both periods in any wind-direction analysis (`wind_rose`, `circular_direction`, `pollution_rose`), and do not read the angles as true compass directions.
 
 ## Background
 The Monterrey metropolitan area sits in a basin ringed by the Sierra Madre Oriental, a setting that traps pollutants under thermal inversions and gives its air quality a strong dependence on terrain and wind. This project began as a way to apply data science and machine learning to environmental monitoring in my hometown, turning a large, messy public dataset into reliable, interpretable insights about local air quality.
