@@ -120,6 +120,11 @@ memory = station.cycles(data=anomalies)["Memory"]
 # Hours that pollutants take to respond to the weather, with ARIMA prewhitening
 lags = station.time_lags()["Strongest Lag"]
 
+# Pollution expected from the weather, and what the weather does not explain
+model = station.weather_model()
+leftover = model["Leftover"]
+station.pollution_rose(data=leftover)
+
 # Pollution rose with another estimate of where the air came from, e.g. a wind model. Here it
 # leaves out the hours after the wind sensor changed (see Known Data Issues)
 before = station.df["direccion_viento"].where(station.df["wind_direction_period"] == 0)

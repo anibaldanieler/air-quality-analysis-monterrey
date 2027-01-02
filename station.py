@@ -4,6 +4,7 @@ import matplotlib.pyplot as plt
 import scipy as sp
 import warnings
 from statsmodels.tsa.arima.model import ARIMA
+from sklearn.ensemble import HistGradientBoostingRegressor
 from collections import namedtuple
 import pvlib
 
@@ -1792,6 +1793,117 @@ class Station:
                 strongest.loc[pair, 'correlation'] = significant.loc[lag, pair]
 
         return {'Strongest Lag': strongest, 'Models': pd.DataFrame(models).set_index('driver'), **tables}
+
+
+    # This helper builds the table of what the weather model knows about each hour: the calendar and
+    # the weather, now and in the hours before (the time lags showed that the effect takes hours)
+    # It returns the calendar and the weather separately
+    def _model_inputs(self, season):
+        WEATHER = ['temperatura', 'humedad_relativa', 'presion_barometrica', 'radiacion_solar', 'velocidad_viento']
+
+        # 1. Calendar. The day of the year is a circle, so that December is next to January
+        dates = self.df['datetime'].dt
+        calendar = pd.DataFrame({'hour': dates.hour, 'weekday': dates.dayofweek})
+        if season:
+            angle = 2 * np.pi * dates.dayofyear / 365.25
+            calendar['year_sin'], calendar['year_cos'] = np.sin(angle), np.cos(angle)
+
+        # 2. Weather. Calm hours have no wind speed, but they are useful: the wind was 0
+        #    Wind direction is left out because its sensor may have been turned
+        now = self.df[WEATHER].copy()
+        now['velocidad_viento'] = now['velocidad_viento'].mask(self.df['is_calm'], 0)
+        weather = now.copy()
+        for column in WEATHER:
+            for lag in [1, 2, 3]:
+                weather[f'{column}_{lag}h_before'] = now[column].shift(lag)
+            for hours in [6, 24]:
+                weather[f'{column}_mean_{hours}h'] = now[column].rolling(hours, min_periods=hours // 2).mean()
+
+        return calendar, weather
+
+
+    # This method estimates how much pollution is expected from the weather and the usual routine
+    # (hour, weekday, season), to see what they do not explain (weather normalization)
+    #   - Expected: the typical pollution for an hour with that weather
+    #   - Leftover: measured - expected, in the units of the pollutant
+    #   - Ratio: measured / expected, e.g. 1.5 is 50% more than expected
+    #   - Scores: fraction of the variance (of the logarithm) explained in weeks the model did not
+    #     see. Without Weather is the same model using only the calendar
+    # The model is a set of small decision trees where each one corrects the previous ones
+    # (gradient boosting). It learns curves and combinations without choosing their shape.
+    # Leftover and Ratio can be passed as data to the other analyses.
+    #
+    # Pitfalls:
+    #   - A leftover is not always a source, it can be weather that is not measured here (e.g. the
+    #     height of the mixing layer), a holiday, or a sensor problem. Check Scores first
+    #   - Sources that change with the weather (e.g. heating) count as weather
+    #   - It sees short events well, but not slow changes in the sources, since the model learns
+    #     them from the weeks around. In a test, an increase of 50% in NO2 was seen complete when
+    #     it lasted 3 days, as 26% when it lasted 14 (43% with season=False), and as 8% when it
+    #     lasted 60 (24% with season=False). Seeing slow changes needs more years
+    #   - Baseline jumps are treated as changes in the sensor. If one was a real change in the
+    #     pollution, it will not show in the leftovers
+    #   - Expected is the typical value and not the mean, so the mean of Leftover is above 0
+    def weather_model(self, pollutants=POLLUTANT_COLUMNS, season=True):
+        FOLDS = 5       # the weeks are divided in 5 parts, each one is predicted from the others
+        GAP_HOURS = 24  # hours left out next to the predicted weeks, since they are too similar
+
+        # 1. Validate/lowercase the column arguments
+        pollutants = self.validate_lower(pollutants)
+
+        # 2. Get what the model knows about each hour
+        calendar, weather = self._model_inputs(season)
+        has_weather = weather[['temperatura', 'velocidad_viento']].notna().any(axis=1).to_numpy()
+        flagged = (self.df['is_spike'] | self.df['is_stuck']).to_numpy()
+
+        # 3. Assign each week to a part, alternating them so that every part has all the seasons
+        fold = np.arange(len(self.df)) // (24 * 7) % FOLDS
+
+        expected = pd.DataFrame(index=self.df.index, columns=pollutants, dtype=float)
+        scores = pd.DataFrame(index=pollutants, columns=['Score', 'Without Weather'], dtype=float)
+        for pollutant in pollutants:
+            values = self.df[pollutant].astype(float)
+            if (values > 0).sum() < 24 * 7 * FOLDS:
+                continue
+
+            # 4. Use the logarithm, since pollution changes in proportions and has extreme values
+            #    Zeros have no logarithm, so they are raised to the lowest normal value
+            y = np.log(values.clip(lower=values[values > 0].quantile(0.01))).to_numpy()
+            measured = ~np.isnan(y)
+
+            # 5. Number the periods between baseline jumps, so the model learns the level of each one
+            jumps = self.baseline_jumps.loc[self.baseline_jumps['variable'] == pollutant, 'date']
+            level = np.searchsorted(pd.to_datetime(jumps).to_numpy(), self.df['datetime'].to_numpy(), side='right')
+
+            # 6. Predict each part with a model that did not see it. The flagged values are not
+            #    used to learn, but they do get an expected value
+            for name, inputs in [('Without Weather', calendar), ('Score', calendar.join(weather))]:
+                inputs = inputs.assign(level=level)
+                predicted = np.full(len(y), np.nan)
+                for part in range(FOLDS):
+                    test = fold == part
+                    near = sp.ndimage.binary_dilation(test, iterations=GAP_HOURS)
+                    train = measured & ~near & ~flagged
+                    model = HistGradientBoostingRegressor(
+                        learning_rate=0.05, max_iter=200, max_leaf_nodes=15, min_samples_leaf=40,
+                        l2_regularization=1, early_stopping=False, random_state=0
+                    ).fit(inputs[train], y[train])
+                    predicted[test] = model.predict(inputs[test])
+
+                # 7. Compare the error with the variance, using the same hours for both models
+                used = measured & has_weather
+                error = np.mean((y[used] - predicted[used]) ** 2)
+                scores.loc[pollutant, name] = 1 - error / np.var(y[used])
+
+            # 8. Return to the original units, leaving blank the hours without weather
+            expected[pollutant] = np.where(has_weather, np.exp(predicted), np.nan)
+
+        return {
+            'Expected': expected,
+            'Leftover': self.df[pollutants] - expected,
+            'Ratio': self.df[pollutants] / expected,
+            'Scores': scores,
+        }
 
 
     # ————————————————————————— ANALYSIS METHODS FINISH HERE ————————————————————————————————————————

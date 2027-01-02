@@ -410,5 +410,39 @@ class StationTest(unittest.TestCase):
         self.assertLess(result['Correlations'].loc[-6:0].abs().max().item(), 0.1)
 
 
+    def test_weather_model_finds_a_planted_source(self):
+        station = make_station(SAMPLE)
+        df = station.df
+        rng = np.random.default_rng(0)
+        # Ozone that depends on the wind 2 hours before, doubled during 4 days by a source
+        wind = df['velocidad_viento'].mask(df['is_calm'], 0).shift(2).fillna(2)
+        df['ozono'] = 0.05 * np.exp(-0.5 * wind + rng.normal(0, 0.2, len(df)))
+        source = df['datetime'].between('2025-05-05', '2025-05-08 23:00')
+        df.loc[source, 'ozono'] *= 2
+        # A pollutant without any pattern
+        df['dioxido_azufre'] = np.exp(rng.normal(size=len(df)))
+        station.baseline_jumps = station.baseline_jumps.iloc[:0]
+
+        result = station.weather_model(['ozono', 'dioxido_azufre'])
+        ratio = result['Ratio']['ozono']
+        self.assertAlmostEqual(ratio[source].median(), 2, delta=0.15)
+        self.assertAlmostEqual(ratio[~source].median(), 1, delta=0.05)
+        scores = result['Scores']
+        self.assertGreater(scores.loc['ozono', 'Score'], 0.7)
+        self.assertLess(scores.loc['ozono', 'Without Weather'], 0.5)
+        self.assertLess(scores.loc['dioxido_azufre', 'Score'], 0.02)
+        np.testing.assert_allclose(result['Leftover'], df[list(ratio.to_frame()) + ['dioxido_azufre']] - result['Expected'])
+
+    def test_weather_model_ignores_baseline_jumps(self):
+        station = make_station(SAMPLE)
+        df = station.df
+        after = df['datetime'] >= '2025-08-12'
+        df['ozono'] = np.exp(np.random.default_rng(0).normal(0, 0.2, len(df))) * np.where(after, 3, 1)
+        station.baseline_jumps = pd.DataFrame({'date': [pd.Timestamp('2025-08-12').date()], 'variable': ['ozono']})
+        ratio = station.weather_model('ozono', season=False)['Ratio']['ozono']
+        self.assertAlmostEqual(ratio[after].median(), 1, delta=0.05)
+        self.assertAlmostEqual(ratio[~after].median(), 1, delta=0.05)
+
+
 if __name__ == '__main__':
     unittest.main()

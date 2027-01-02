@@ -4,3 +4,4 @@ matplotlib==3.10.0
 scipy==1.16.0
 pvlib==0.13.0
 statsmodels==0.15.0
+scikit-learn==1.8.0
