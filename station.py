@@ -1266,22 +1266,22 @@ class Station:
             }
 
 
-    # This helper gets the mean of the values in each sector and over all sectors, once per row of
-    # day_counts (how many times each day is counted). Hours without a value or a sector are
-    # left out
+    # This helper gets the mean of the values in each group (e.g. wind sectors, hours of the day)
+    # and over all groups, once per row of day_counts (how many times each day is counted). Hours
+    # without a value or a group are left out
     @staticmethod
-    def _sector_means(values, sector_idx, sectors, day_counts):
+    def _group_means(values, group_idx, groups, day_counts):
 
-        # 1. Mark the sector of each usable hour (hours x sectors)
-        valid = ~(np.isnan(values) | np.isnan(sector_idx))
-        in_sector = (sector_idx[:, None] == np.arange(sectors)) & valid[:, None]
+        # 1. Mark the group of each usable hour (hours x groups)
+        valid = ~(np.isnan(values) | np.isnan(group_idx))
+        in_group = (group_idx[:, None] == np.arange(groups)) & valid[:, None]
 
         # 2. Add up the values and the hours of each day, then of each replicate
-        sums = np.where(in_sector, values[:, None], 0.0).reshape(-1, 24, sectors).sum(axis=1)
-        hours = in_sector.reshape(-1, 24, sectors).sum(axis=1)
+        sums = np.where(in_group, values[:, None], 0.0).reshape(-1, 24, groups).sum(axis=1)
+        hours = in_group.reshape(-1, 24, groups).sum(axis=1)
         sums, hours = day_counts @ sums, day_counts @ hours
 
-        # 3. A sector that was never drawn has no mean, leave it as NaN
+        # 3. A group that was never drawn has no mean, leave it as NaN
         with np.errstate(invalid='ignore', divide='ignore'):
             return sums / hours, sums.sum(axis=1) / hours.sum(axis=1)
 
@@ -1376,8 +1376,8 @@ class Station:
             for statistic, x in [('Mean', values), ('CPF', episodes)]:
 
                 # 6. Get the observed statistics and their value in every replicate
-                sector_means, overall = self._sector_means(x, sector_idx, sectors, observed)
-                sector_reps, overall_reps = self._sector_means(x, sector_idx, sectors, day_counts)
+                sector_means, overall = self._group_means(x, sector_idx, sectors, observed)
+                sector_reps, overall_reps = self._group_means(x, sector_idx, sectors, day_counts)
                 sector_means, overall = sector_means[0], overall[0]
                 overall_df.loc[statistic, pollutant] = overall
 
@@ -1419,6 +1419,167 @@ class Station:
             'Rose': tables['Mean'],
             'CPF': tables['CPF'],
             }
+
+
+    # This method explains why ozone is higher or lower than usual in each group (e.g. hour of the
+    # day, season). NO turns ozone into NO2 and sunlight turns it back, so ozone alone can drop
+    # without disappearing. Their sum, Ox = ozone + NO2, does not change with this exchange
+    # Since ozone = Ox - NO2, each difference from the mean splits exactly into two parts:
+    #   - From Ox: ozone was produced, destroyed, or brought by other air
+    #   - From NO2: ozone was only exchanged with NO2
+    #
+    # Pitfalls:
+    #   - A higher Ox can be local production or ozone mixed down from above, it cannot tell which
+    #   - NO2 emitted directly by vehicles and industry also counts as Ox
+    #   - Many NO2 sensors also read other nitrogen compounds, which makes Ox too high
+    #   - The confidence intervals are for each group, not corrected for multiple comparisons
+    def ox_profile(self, groupby='time', alpha=0.05, block_days=14, n_boot=1000, seed=0):
+
+        # 1. Validate/lowercase the column arguments
+        groupby = self.validate_lower(groupby)
+
+        # 2. Calculate Ox, using only the hours with both pollutants so that the parts add up
+        both = self.df['ozono'].notna() & self.df['dioxido_nitrogeno'].notna()
+        ozone = self.df['ozono'].where(both)
+        no2 = self.df['dioxido_nitrogeno'].where(both)
+        variables = {'Ozone': ozone, 'NO2': no2, 'Ox': ozone + no2}
+
+        # 3. Number the groups and draw the bootstrap replicates
+        groups = self.df.groupby(groupby)
+        labels = groups.size().index
+        group_idx = groups.ngroup().to_numpy(dtype=float)
+        n_days = len(self.df) // 24
+        day_counts = self._draw_blocks(n_days, block_days, n_boot, seed)
+        t_critical = sp.stats.t.ppf(1 - alpha / 2, int(np.ceil(n_days / block_days)) - 1)
+
+        # 4. Get the mean of each group, its difference from the mean of all the hours, and the
+        #    margin of error of that difference
+        means, differences, margins = [pd.DataFrame(index=labels) for _ in range(3)]
+        for name, values in variables.items():
+            values = values.to_numpy(dtype=float)
+            group_means, overall = self._group_means(values, group_idx, len(labels), np.ones((1, n_days)))
+            group_reps, overall_reps = self._group_means(values, group_idx, len(labels), day_counts)
+            means[name] = group_means[0]
+            differences[name] = group_means[0] - overall[0]
+            margins[name] = t_critical * np.nanstd(group_reps - overall_reps[:, None], axis=0, ddof=1)
+
+        # 5. Split the difference in ozone into its two parts. More NO2 means less ozone, so the
+        #    sign of NO2 is reversed
+        parts = pd.DataFrame({
+            'Ozone Difference': differences['Ozone'],
+            'From Ox': differences['Ox'],
+            'From NO2': -differences['NO2'],
+        })
+        margins.columns = ['Ozone Difference', 'From NO2', 'From Ox']
+        margins = margins[parts.columns]
+
+        # 6. Return the means, the parts, and their confidence intervals
+        return {
+            'Means': means,
+            'Parts': parts,
+            'CI Lower': parts - margins,
+            'CI Upper': parts + margins,
+        }
+
+
+    # This method measures how pollution builds up when the air is stagnant and how it clears when
+    # the wind returns. A stagnation event is a run of hours with wind under speed_limit (m/s),
+    # calm hours included. For each event it gets:
+    #   - Build-up: change since the hour before the event began, for each hour of the event
+    #   - Clearing: change since the last hour of the event, for each hour after it ended
+    #
+    # Most events happen at night, so pass the output of anomalies as data to avoid measuring the
+    # normal change from day to night.
+    #
+    # Pitfalls:
+    #   - Only the long events reach the last hours of the build-up, and they may be different
+    #     from the short ones. Check how many events each hour has
+    #   - The result depends on speed_limit, so check that it holds with other limits
+    #   - One hour of stronger wind splits an event in two, and a missing hour ends it
+    #   - Emissions can also change during an event, it is not only the effect of the wind
+    #   - One spike can dominate the mean of a few events, so repeat it without the flagged values
+    #   - The confidence intervals are for each hour, not corrected for multiple comparisons
+    def stagnation(self, pollutants=POLLUTANT_COLUMNS, speed_limit=1.5, alpha=0.05, block_days=14,
+                   n_boot=1000, seed=0, data=None):
+        MIN_HOURS = 3        # shorter runs are not events
+        BUILD_UP_HOURS = 12  # hours of each event to follow
+        CLEARING_HOURS = 6   # hours after each event to follow
+        MIN_EVENTS = 10      # events needed to report an hour
+
+        # 1. Validate/lowercase the column arguments
+        pollutants = self.validate_lower(pollutants)
+        df = self._analysis_data(data)
+
+        # 2. Find the stagnant hours. Calm hours have no wind speed, but they are stagnant too
+        speed = self.df['velocidad_viento'].mask(self.df['is_calm'], 0)
+        stagnant = speed < speed_limit
+        run = (stagnant != stagnant.shift()).cumsum()
+
+        # 3. Save the events that are long enough
+        events = pd.DataFrame([
+            {'start': rows[0], 'end': rows[-1], 'hours': len(rows)}
+            for rows in self.df.index[stagnant].groupby(run[stagnant]).values() if len(rows) >= MIN_HOURS
+        ], columns=['start', 'end', 'hours']).sort_values('start', ignore_index=True)
+
+        # 4. Draw the bootstrap replicates. Each event counts as many times as the day it started,
+        #    so events stay whole and events of nearby days stay together
+        n_days = len(df) // 24
+        day_counts = self._draw_blocks(n_days, block_days, n_boot, seed)
+        event_counts = day_counts[:, events['start'].to_numpy(dtype=int) // 24]
+        t_critical = sp.stats.t.ppf(1 - alpha / 2, int(np.ceil(n_days / block_days)) - 1)
+
+        # 5. Get the rows to follow in each event (events x hours), -1 where there is nothing to
+        #    follow: after the event ended, or after the wind stopped again
+        in_event = np.full((len(events), BUILD_UP_HOURS), -1)
+        after_event = np.full((len(events), CLEARING_HOURS), -1)
+        windy = (speed >= speed_limit).to_numpy()
+        for k, event in events.iterrows():
+            rows = np.arange(event['start'], event['end'] + 1)[:BUILD_UP_HOURS]
+            in_event[k, :len(rows)] = rows
+            for hour in range(CLEARING_HOURS):
+                row = event['end'] + 1 + hour
+                if row >= len(df) or not windy[row]:
+                    break
+                after_event[k, hour] = row
+
+        phases = {
+            'Build-up': (events['start'].to_numpy(dtype=int) - 1, in_event),
+            'Clearing': (events['end'].to_numpy(dtype=int), after_event),
+        }
+
+        results = {}
+        for phase, (reference, rows) in phases.items():
+            hours = pd.Index(np.arange(1, rows.shape[1] + 1), name='hour')
+            tables = {name: pd.DataFrame(index=hours, columns=pollutants, dtype=float)
+                      for name in ['Change', 'CI Lower', 'CI Upper', 'Events']}
+
+            for pollutant in pollutants:
+                # 6. Get the change of each event since its reference hour. The NaN at the end is
+                #    what the rows marked with -1 read
+                values = np.append(df[pollutant].to_numpy(dtype=float), np.nan)
+                change = values[rows] - values[reference][:, None]
+                valid = ~np.isnan(change)
+                n_events = valid.sum(axis=0)
+
+                # 7. Average the events, in the data and in every replicate
+                total = np.where(valid, change, 0)
+                with np.errstate(invalid='ignore', divide='ignore'):
+                    mean = total.sum(axis=0) / n_events
+                    replicates = (event_counts @ total) / (event_counts @ valid)
+                margin = t_critical * np.nanstd(replicates, axis=0, ddof=1)
+
+                # 8. Store the results, leaving blank the hours with too few events
+                enough = n_events >= MIN_EVENTS
+                tables['Change'][pollutant] = np.where(enough, mean, np.nan)
+                tables['CI Lower'][pollutant] = np.where(enough, mean - margin, np.nan)
+                tables['CI Upper'][pollutant] = np.where(enough, mean + margin, np.nan)
+                tables['Events'][pollutant] = n_events
+            results[phase] = tables
+
+        # 9. Return the events with their dates and the results of each phase
+        for column in ['start', 'end']:
+            events[column] = self.df['datetime'].to_numpy()[events[column].to_numpy(dtype=int)]
+        return {'Events': events, **results}
 
 
     # ————————————————————————— ANALYSIS METHODS FINISH HERE ————————————————————————————————————————

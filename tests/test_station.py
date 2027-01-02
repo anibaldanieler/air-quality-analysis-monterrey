@@ -343,5 +343,39 @@ class StationTest(unittest.TestCase):
         self.assertEqual(kept.notna().sum(), (measured > 0).sum())
 
 
+    def test_ox_profile_parts_add_up(self):
+        result = self.station.ox_profile('time', n_boot=20)
+        parts, means = result['Parts'], result['Means']
+        self.assertEqual(len(parts), 24)
+        np.testing.assert_allclose(parts['From Ox'] + parts['From NO2'], parts['Ozone Difference'], atol=1e-12)
+        df = self.station.df.dropna(subset=['ozono', 'dioxido_nitrogeno'])
+        ox = (df['ozono'] + df['dioxido_nitrogeno']).groupby(df['time']).mean()
+        np.testing.assert_allclose(means['Ox'], ox)
+        for name in parts:
+            self.assertTrue((result['CI Lower'][name] < parts[name]).all())
+        self.assertEqual(len(self.station.ox_profile(['season', 'time'], n_boot=20)['Means']), 96)
+
+    def test_stagnation_measures_a_planted_build_up(self):
+        station = make_station(SAMPLE)
+        df = station.df
+        # Every day has 5 hours of light wind (one of them calm) where ozone grows 1 per hour,
+        # and then it drops back at once. The record starts with wind
+        hour = df['datetime'].dt.hour
+        df['velocidad_viento'] = np.where(hour.between(3, 7), 1.0, 4.0)
+        df['is_calm'] = hour == 5
+        df.loc[df['is_calm'], 'velocidad_viento'] = np.nan
+        df['ozono'] = np.where(hour.between(3, 7), hour - 2.0, 0.0)
+        result = station.stagnation('ozono', n_boot=20)
+        self.assertEqual(len(result['Events']), 365)
+        self.assertTrue((result['Events']['hours'] == 5).all())
+        np.testing.assert_allclose(result['Build-up']['Change']['ozono'][:5], [1, 2, 3, 4, 5])
+        self.assertTrue(result['Build-up']['Change']['ozono'][5:].isna().all())
+        np.testing.assert_allclose(result['Clearing']['Change']['ozono'], -5)
+
+        # A missing wind speed ends the event
+        df.loc[hour == 6, 'velocidad_viento'] = np.nan
+        self.assertTrue((station.stagnation('ozono', n_boot=20)['Events']['hours'] == 3).all())
+
+
 if __name__ == '__main__':
     unittest.main()

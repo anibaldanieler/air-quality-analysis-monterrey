@@ -107,7 +107,13 @@ corrected = station.tier_2_correlation(*pairs, data=anomalies)
 # Which wind directions bring unusually high pollution (pollution rose and CPF)
 rose = station.pollution_rose(data=anomalies)
 
-# Same analysis with another estimate of where the air came from, e.g. a wind model. Here it
+# Why ozone changes: produced or only exchanged with NO2 (Ox = ozone + NO2)
+ox = station.ox_profile("time")
+
+# How pollution builds up in light wind and clears when the wind returns
+stagnation = station.stagnation(speed_limit=1.5, data=anomalies)
+
+# Pollution rose with another estimate of where the air came from, e.g. a wind model. Here it
 # leaves out the hours after the wind sensor changed (see Known Data Issues)
 before = station.df["direccion_viento"].where(station.df["wind_direction_period"] == 0)
 rose_before = station.pollution_rose(data=anomalies, direction=before)
