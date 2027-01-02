@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import scipy as sp
 
 from station import Station
 
@@ -151,6 +152,31 @@ class City:
             enough = others.notna().sum(axis=1) >= self.MIN_NEIGHBORS
             result[number] = table[number] - others.median(axis=1).where(enough)
         return result
+
+
+    # This helper gets the percentile of the stations in each hour, without the missing ones. It gives
+    # the same as quantile(axis=1) of pandas, which takes minutes with this many hours
+    @staticmethod
+    def _hourly_percentile(table, part):
+        values = np.sort(table.to_numpy(dtype=float), axis=1)  # the missing values go last
+        position = (table.notna().sum(axis=1).to_numpy() - 1).clip(0) * part
+        below = np.floor(position).astype(int)
+        above = np.ceil(position).astype(int)
+        hours = np.arange(len(values))
+        lower, upper = values[hours, below], values[hours, above]
+        return pd.Series(lower + (upper - lower) * (position - below), index=table.index)
+
+
+    # This helper gets the pollutants of the clean stations (stations x pollutants tables), and leaves
+    # blank the values that are still flagged as not sure
+    def _clean_pollutant(self, pollutant):
+        values = self.table(pollutant, clean=True)
+        for number, station in self.clean.items():
+            spikes = station.spikes.loc[station.spikes['variable'] == pollutant, 'datetime']
+            values.loc[spikes, number] = np.nan
+            for stuck in station.stuck_sensors[station.stuck_sensors['variable'] == pollutant].itertuples():
+                values.loc[stuck.start:stuck.end, number] = np.nan
+        return values
 
 
     # ————————————————————————————— CLEANING METHODS ———————————————————————————————————————————————
@@ -657,7 +683,8 @@ class City:
         def in_doubt(table, check, time):
             kept = decisions[(decisions['check'] == check) & (decisions['decision'] == 'not sure')]
             pairs = set(zip(kept['variable'], kept['start']))
-            return table[[pair in pairs for pair in zip(table['variable'], pd.to_datetime(table[time]))]].reset_index(drop=True)
+            keep = [pair in pairs for pair in zip(table['variable'], pd.to_datetime(table[time]))]
+            return table[np.array(keep, dtype=bool)].reset_index(drop=True)
 
         station.spikes = in_doubt(station.spikes, 'spike', 'datetime')
         df['is_spike'] = df['datetime'].isin(station.spikes['datetime'])
@@ -675,5 +702,154 @@ class City:
         pairs = set(zip(rejected['variable'], rejected['start']))
         jumps = station.baseline_jumps
         keep = [pair not in pairs for pair in zip(jumps['variable'], pd.to_datetime(jumps['date']))]
-        station.baseline_jumps = jumps[keep].reset_index(drop=True)
+        station.baseline_jumps = jumps[np.array(keep, dtype=bool)].reset_index(drop=True)
         return station
+
+
+    # ————————————————————————————— ANALYSIS METHODS ———————————————————————————————————————————————
+
+    # This method separates the pollution of each hour in two parts:
+    #   - Regional: what all the stations have at the same time. It comes from the whole city, or
+    #     from outside of it
+    #   - Local: what each station has above the regional part. It comes from what is near it
+    # The regional part is the 25th percentile of the stations in each hour (the level that almost
+    # all of them reach). The lowest station is not used, since it can be low only because of the
+    # error of its sensor.
+    # Ozone works the other way around: fresh NO from the traffic destroys it, so the regional
+    # part is the 75th percentile, and the local part is usually negative (ozone that was lost)
+    #
+    # It returns:
+    #   - Levels: mean regional part, mean local part of each station, and its confidence interval
+    #   - Regional Share: percentage of the mean of each station that is regional
+    #   - Difference: local part of each station minus the average of all the stations, with its
+    #     p-value corrected for the number of comparisons
+    #   - By Year: local part of each year. A place that is really more polluted should be above the
+    #     others every year, a sensor problem comes and goes
+    #   - Shared Variation: how much of the ups and downs of each station (R squared) also happen in
+    #     the median of the others. It is done with the values, and after removing the daily and
+    #     seasonal cycles. It does not depend on the level of the sensors
+    #   - Without One: mean regional part if each station is left out. It should not change much
+    #   - Profile: both parts by hour of the day, or by any other groupby
+    #   - Regional and Local: both parts in every hour. Local can be passed as data to the analyses
+    #     of each clean station, e.g. to find from where the local pollution comes:
+    #     city.clean[148].pollution_rose(data=result['Local'][148])
+    #
+    # Pitfalls:
+    #   - All the stations are inside the city, so the regional part also has the pollution that
+    #     the city makes and mixes. Separating it needs a station outside of the city
+    #   - A plume that covers most of the stations counts as regional, and a source that is next to
+    #     every station (e.g. traffic) has a part that counts as regional
+    #   - An error in the level of a sensor looks like local pollution. Do not use the levels of CO,
+    #     its sensors change their level every few months. Its Shared Variation is fine
+    #   - The regional part is always near the lower stations, so the local part is almost always
+    #     positive. Use Difference to compare the stations, not if Local is above 0
+    def regional_local(self, pollutants=Station.POLLUTANT_COLUMNS, groupby='time', alpha=0.05,
+                       block_days=14, n_boot=1000, seed=0):
+        REGIONAL = 0.25      # percentile of the stations used as the regional part
+        MIN_STATIONS = 5     # stations with data needed in an hour
+        DESTROYED = ['ozono']  # pollutants that are lower near their sources
+
+        # 1. Validate/lowercase the arguments
+        first = next(iter(self.clean.values()))
+        pollutants = first.validate_lower(pollutants)
+        groupby = first.validate_lower(groupby)
+        numbers = list(self.clean)
+        min_stations = min(MIN_STATIONS, len(numbers))
+
+        # 2. Draw the same days for all the stations. They share the weather, so they are not
+        #    independent, and drawing each one alone would give a wrong error to their differences
+        n_days = len(self.datetime) // 24
+        day_counts = np.vstack([np.ones(n_days), Station._draw_blocks(n_days, block_days, n_boot, seed)])
+        t_critical = sp.stats.t.ppf(1 - alpha / 2, int(np.ceil(n_days / block_days)) - 1)
+
+        # This helper gets the mean of each column in the data (first row) and in every replicate
+        def means(table):
+            valid = table.notna().to_numpy()
+            sums = np.where(valid, table.to_numpy(), 0).reshape(n_days, 24, -1).sum(axis=1)
+            hours = valid.reshape(n_days, 24, -1).sum(axis=1)
+            with np.errstate(invalid='ignore', divide='ignore'):
+                return (day_counts @ sums) / (day_counts @ hours)
+
+        calendar = pd.DataFrame({'datetime': self.datetime}, index=self.datetime)
+        calendar['time'], calendar['month'] = self.datetime.time, self.datetime.month
+        calendar['year'] = self.datetime.year
+        calendar['season'] = [Station.get_astronomical_season(day) for day in self.datetime]
+
+        anomalies = {number: station.anomalies(pollutants).set_index(station.df['datetime'])
+                     for number, station in self.clean.items()}
+
+        levels, by_year, without_one, profiles, p_values = [], {}, {}, {}, {}
+        share, difference, shared, shared_anomalies = [
+            pd.DataFrame(index=pd.Index(numbers, name='station'), columns=pollutants, dtype=float) for _ in range(4)
+        ]
+        regional_hours = pd.DataFrame(index=self.datetime, columns=pollutants, dtype=float)
+        local_hours = {number: pd.DataFrame(index=self.datetime, columns=pollutants, dtype=float) for number in numbers}
+        for pollutant in pollutants:
+            # 3. Separate both parts, only in the hours with enough stations
+            values = self._clean_pollutant(pollutant)
+            values = values[values.notna().sum(axis=1) >= min_stations].reindex(self.datetime)
+            if values.notna().sum().min() == 0:
+                continue
+            part = 1 - REGIONAL if pollutant in DESTROYED else REGIONAL
+            regional = self._hourly_percentile(values, part)
+            local = values.sub(regional, axis=0)
+            regional_hours[pollutant] = regional
+            for number in numbers:
+                local_hours[number][pollutant] = local[number]
+
+            # 4. Get the means and their confidence intervals
+            both = pd.concat([regional.rename('regional'), local], axis=1)
+            replicates = means(both)
+            margin = t_critical * replicates[1:].std(axis=0, ddof=1)
+            for k, name in enumerate(both.columns):
+                levels.append([pollutant, name, replicates[0, k], replicates[0, k] - margin[k], replicates[0, k] + margin[k]])
+            share[pollutant] = [100 * (1 - local[number].mean() / values[number].mean()) for number in numbers]
+
+            # 5. Compare each station with the average of all of them
+            above = replicates[:, 1:] - replicates[:, 1:].mean(axis=1, keepdims=True)
+            difference[pollutant] = above[0]
+            t_values = np.abs(above[0]) / above[1:].std(axis=0, ddof=1)
+            p_values[pollutant] = 2 * sp.stats.t.sf(t_values, int(np.ceil(n_days / block_days)) - 1)
+            by_year[pollutant] = local.groupby(self.datetime.year).mean()
+
+            # 6. Get how much of the variation is shared with the median of the others
+            cycles = pd.DataFrame({
+                number: anomalies[number][pollutant] for number in numbers
+            }).reindex(self.datetime).where(values.notna())
+            for number in numbers:
+                shared.loc[number, pollutant] = values[number].corr(values.drop(columns=number).median(axis=1)) ** 2
+                shared_anomalies.loc[number, pollutant] = cycles[number].corr(cycles.drop(columns=number).median(axis=1)) ** 2
+
+            # 7. Repeat the regional part without each station, in the same hours
+            without_one[pollutant] = {
+                number: self._hourly_percentile(values.drop(columns=number), part).mean() for number in numbers
+            }
+            profiles[pollutant] = both.groupby([calendar[column] for column in groupby]).mean()
+
+        # 8. Correct the p-values for the number of comparisons (Benjamini-Hochberg), like in the
+        #    correlations
+        p_values = pd.DataFrame(p_values, index=difference.index).reindex(columns=pollutants)
+        tested = p_values.notna().to_numpy()
+        adjusted = np.full(p_values.shape, np.nan)
+        adjusted[tested] = sp.stats.false_discovery_control(p_values.to_numpy()[tested])
+
+        # 9. Put the local part in the same rows as the df of each station
+        local_hours = {
+            number: table.reindex(self.clean[number].df['datetime']).set_index(self.clean[number].df.index)
+            for number, table in local_hours.items()
+        }
+
+        return {
+            'Levels': pd.DataFrame(levels, columns=['pollutant', 'part', 'mean', 'CI Lower', 'CI Upper'])
+                        .set_index(['pollutant', 'part']),
+            'Regional Share': share,
+            'Difference': difference,
+            'Adjusted p-values': pd.DataFrame(adjusted, index=difference.index, columns=pollutants),
+            'By Year': pd.concat(by_year, axis=1),
+            'Shared Variation': shared,
+            'Shared Variation (anomalies)': shared_anomalies,
+            'Without One': pd.DataFrame(without_one),
+            'Profile': pd.concat(profiles, axis=1),
+            'Regional': regional_hours,
+            'Local': local_hours,
+        }

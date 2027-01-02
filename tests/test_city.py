@@ -58,6 +58,8 @@ class CityTest(unittest.TestCase):
         raw[5].loc['2025-02-01':'2025-03-31 23:00', 'humedad_relativa'] += rng.integers(0, 9, len(
             raw[5].loc['2025-02-01':'2025-03-31 23:00']))
 
+        raw[5]['dioxido_azufre'] += 0.02  # a source next to station 5
+
         cls.raw, stations = raw, []
         with tempfile.TemporaryDirectory() as folder, warnings.catch_warnings():
             warnings.simplefilter('ignore')
@@ -128,6 +130,38 @@ class CityTest(unittest.TestCase):
         self.assertEqual(raw.shape, clean.shape)
         self.assertFalse(raw.equals(clean))
         self.assertEqual(len(self.city.clean[1].df), len(self.city.stations[1].df))
+
+    def test_hourly_percentile_matches_pandas(self):
+        rng = np.random.default_rng(0)
+        table = pd.DataFrame(rng.random((200, 7))).mask(rng.random((200, 7)) < 0.4)
+        table.iloc[0] = np.nan
+        for part in (0.25, 0.75):
+            np.testing.assert_allclose(City._hourly_percentile(table, part), table.quantile(part, axis=1))
+
+    def test_regional_local_finds_the_local_source(self):
+        result = self.city.regional_local(['dioxido_azufre', 'particulas_PM10'], n_boot=100)
+        local = result['Levels']['mean']['dioxido_azufre']
+        self.assertAlmostEqual(local[5], 0.02, delta=0.001)
+        for number in (1, 2, 3, 4):
+            self.assertAlmostEqual(local[number], 0, delta=0.001)
+            self.assertLess(result['Difference'].loc[number, 'dioxido_azufre'], 0)
+        self.assertLess(result['Adjusted p-values'].loc[5, 'dioxido_azufre'], 0.001)
+        # Both parts add up to the clean values, in the rows of each station
+        values = self.city._clean_pollutant('particulas_PM10')[5]
+        both = result['Regional']['particulas_PM10'].to_numpy() + result['Local'][5]['particulas_PM10'].to_numpy()
+        np.testing.assert_allclose(both, values, atol=1e-9)
+        # The stations are copies with a little noise, so almost everything is shared
+        self.assertGreater(result['Shared Variation']['particulas_PM10'].min(), 0.9)
+
+    def test_ozone_is_lower_near_the_sources(self):
+        result = self.city.regional_local(['ozono'], n_boot=100)
+        self.assertLess(result['Levels']['mean']['ozono'].drop('regional').mean(), 0)
+
+    def test_clean_tables_keep_their_columns(self):
+        for number in NUMBERS:
+            for name in ('spikes', 'stuck_sensors', 'particle_conflicts', 'baseline_jumps', 'wind_direction_jumps'):
+                self.assertEqual(list(getattr(self.city.clean[number], name).columns),
+                                 list(getattr(self.city.stations[number], name).columns))
 
     def test_few_stations(self):
         with self.assertRaisesRegex(ValueError, 'at least 4'):

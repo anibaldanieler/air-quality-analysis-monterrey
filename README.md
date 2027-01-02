@@ -74,6 +74,11 @@ city.drifts       # stations that move away from the others little by little
 city.stations[148].df
 city.clean[148].pollution_rose()
 city.table("ozono", clean=True)  # one column per station
+
+# What all the stations share (regional) and what each one adds (local)
+parts = city.regional_local()
+parts["Difference"]  # how much each station adds compared with the average station
+city.clean[139].pollution_rose(data=parts["Local"][139])  # from where the local part comes
 ```
 
 ## Project Structure
