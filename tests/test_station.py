@@ -538,5 +538,39 @@ class StationTest(unittest.TestCase):
         self.assertEqual(calm[2025], self.station.df['is_calm'].sum())
 
 
+    def test_outages(self):
+        variables = Station.MEASUREMENT_COLUMNS
+        raw = self.raw[self.raw['datetime'] >= '2025-03-01'].set_index('datetime').copy()
+        raw[variables] = raw[variables].fillna(1)
+        # One outage where only ozone works, one at night with only radiation, and a dead sensor
+        raw.loc['2025-04-01 10:00':'2025-04-01 14:00', [v for v in variables if v != 'ozono']] = np.nan
+        raw.loc['2025-05-01 00:00':'2025-05-01 02:00', [v for v in variables if v != 'radiacion_solar']] = np.nan
+        raw.loc['2025-05-01 00:00':'2025-05-01 02:00', 'radiacion_solar'] = 0
+        raw.loc['2025-06-01':, 'particulas_PM25'] = np.nan
+        raw.loc['2025-07-01 00:00':'2025-07-01 09:00', 'monoxido_carbono'] = np.nan
+        raw = raw.reindex(pd.date_range('2025-03-01', raw.index.max(), freq='h', name='datetime'))
+        gaps = raw['estacion'].isna()
+        raw.loc[gaps, variables] = 1
+        raw['estacion'] = 148
+        station = self.station_from_folder(data=raw.reset_index())
+        outages = station.outages
+        self.assertEqual(outages['length'].tolist(), [5, 3])
+        self.assertEqual(outages['reporting_all'].tolist(), [['ozono'], ['radiacion_solar']])
+        self.assertAlmostEqual(outages['efficiency'][0], 1 / 15)
+        self.assertEqual(outages['efficiency'][1], 0)
+        types = station.sensor_types()
+        self.assertEqual(types.loc['ozono', 'Type'], 'anomaly')
+        self.assertEqual(types.loc['temperatura', 'Type'], 'baseline')
+        self.assertEqual(types.loc['monoxido_carbono', 'Type'], 'flaky')
+        self.assertEqual(types.loc['monoxido_carbono', 'Extra Hours'], 10)
+        # A sensor that was removed is not failing
+        self.assertEqual(types.loc['particulas_PM25', 'Extra Hours'], 0)
+
+    def test_calm_wind_is_not_an_outage(self):
+        calm = self.station.df['is_calm'] & self.station.df['temperatura'].notna()
+        self.assertGreater(calm.sum(), 0)
+        self.assertFalse(self.station.sensor_missing.loc[calm, 'velocidad_viento'].any())
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -45,6 +45,7 @@ class Station:
         self._in_range()
         self._wind_units()
         self._solar_processing()
+        self._outage_check()
         self._wind_processing()
         self._wind_direction_check()
         self._spike_check()
@@ -293,6 +294,58 @@ class Station:
 
         suspect = (self.df['radiacion_solar'] > NIGHT_RADIATION) & (self.df['sun_elevation'] < NIGHT_ELEVATION)
         self.df.loc[suspect, 'radiacion_solar'] = pd.NA
+
+
+    # This method identifies station-wide failures (outages), where these are defined by 60% of the
+    # installed sensors returning a null value in the same hour
+    # It has to run before the calm wind is turned into NaNs, since that is not a failure
+    # Important to note that a sensor without data for more than 30 days is not counted as
+    # installed (e.g. there were no weather sensors before 2016). If no sensor is left, the whole
+    # station is out
+    def _outage_check(self):
+        OUTAGE_LIMIT = 0.6     # fraction of the installed sensors without data
+        MAX_SILENCE = 30 * 24  # hours
+        NIGHT_THRESHOLD = 0    # sun at/below horizon = night
+
+        # 1. Null Mask, and the sensors that were installed in each hour
+        self.sensor_missing = self.df[self.MEASUREMENT_COLUMNS].isna()
+        self.sensor_installed = pd.DataFrame(index=self.df.index)
+        for col, missing in self.sensor_missing.items():
+            run = (missing != missing.shift()).cumsum()
+            silence = missing.groupby(run).transform('sum')
+            self.sensor_installed[col] = silence <= MAX_SILENCE
+
+        # 2. Detect station-wide outages
+        working = self.sensor_installed & ~self.sensor_missing
+        installed_count = self.sensor_installed.sum(axis=1)
+        efficiency = (working.sum(axis=1) / installed_count).fillna(0)  # no sensor left is 0
+        self.df['is_outage'] = 1 - efficiency >= OUTAGE_LIMIT
+
+        # 3. Get the length, efficiency (fraction of the installed sensors that kept reporting),
+        #    and the sensors that reported in every hour or in some hours of each outage
+        outages = []
+        run = (self.df['is_outage'] != self.df['is_outage'].shift()).cumsum()
+        for _, rows in self.df.index[self.df['is_outage']].groupby(run[self.df['is_outage']]).items():
+            reporting = working.loc[rows]
+            reporting_all = list(reporting.columns[reporting.all()])
+            reporting_any = list(reporting.columns[reporting.any() & ~reporting.all()])
+
+            # 3.5 At night the radiation is 0 even if the sensor is out, so it does not count
+            is_night = (self.df.loc[rows, 'sun_elevation'] <= NIGHT_THRESHOLD).all()
+            only_radiation = reporting_all == ['radiacion_solar'] and not reporting_any
+            outages.append({
+                'start': self.df.loc[rows[0], 'datetime'],
+                'end': self.df.loc[rows[-1], 'datetime'],
+                'length': len(rows),
+                'efficiency': 0.0 if only_radiation and is_night else efficiency[rows].mean(),
+                'reporting_all': reporting_all,
+                'reporting_any': reporting_any,
+            })
+
+        # Save the list of outages
+        self.outages = pd.DataFrame(
+            outages, columns=['start', 'end', 'length', 'efficiency', 'reporting_all', 'reporting_any']
+        )
 
 
     # This method identifies the wind speed sensor floor and turns those values into NaNs
@@ -684,6 +737,56 @@ class Station:
 
 
     # ————————————————————————— ANALYSIS METHODS BEGIN HERE —————————————————————————————————————————
+
+    # This method classifies the sensors by how they behave during the outages:
+    #   - baseline: only out during outages
+    #   - flaky: out during outages and also at other times
+    #   - anomaly: kept working during some outages
+    #   - not installed: without data in the whole period
+    # It also returns the fraction of the outage hours where each sensor was out (Coverage), the
+    # hours it was out without an outage (Extra Hours), and the fraction of the hours it worked
+    # since it was installed (Uptime). Use groupby (e.g. 'year') to see how they change
+    # Important to note that rain or radiation can look flaky in the years where the station only
+    # reported them when they were above 0
+    def sensor_types(self, groupby=None):
+        COVERAGE_TOL = 0.01  # Gives some margin to deal with rounding errors
+
+        groupby = [] if groupby is None else self.validate_lower(groupby)
+        groups = self.df.groupby(groupby).groups if groupby else {'all': self.df.index}
+
+        rows = []
+        for group, index in groups.items():
+            outage = self.df.loc[index, 'is_outage']
+            for col in self.MEASUREMENT_COLUMNS:
+                # 1. Only use the hours where the sensor was installed
+                installed = self.sensor_installed.loc[index, col]
+                missing = self.sensor_missing.loc[index, col] & installed
+                outage_hours = (outage & installed).sum()
+
+                # 2. Score each sensor against the outages
+                excess = (missing & ~outage).sum()  # Sensor specific failures
+                coverage = (missing & outage).sum() / outage_hours if outage_hours > 0 else np.nan
+
+                # 3. Classify
+                if not installed.any():
+                    sensor_type = 'not installed'
+                elif coverage < 1 - COVERAGE_TOL:
+                    sensor_type = 'anomaly'
+                else:
+                    sensor_type = 'flaky' if excess > 0 else 'baseline'
+
+                rows.append({
+                    'group': group,
+                    'sensor': col,
+                    'Type': sensor_type,
+                    'Coverage': coverage,
+                    'Extra Hours': excess,
+                    'Uptime': 1 - missing.sum() / installed.sum() if installed.any() else np.nan,
+                })
+
+        table = pd.DataFrame(rows)
+        return table.set_index(['group', 'sensor']) if groupby else table.drop(columns='group').set_index('sensor')
+
 
     # This method generates a profile of general statistics for the linear meteorological variables
     # including: count, mean, std, sem, median, iqr, min, and max, aggregated based on the groupby

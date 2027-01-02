@@ -81,6 +81,13 @@ station = Station(
     alt=636,
 )
 
+# csv_path can also be a folder (or a list) with the yearly files of one station. Files named
+# ..._2020.csv only keep the rows of that year, since SINAICA sometimes returns the wrong days
+
+# Station-wide failures, and how each sensor behaves during them
+outages = station.outages
+sensors = station.sensor_types("year")
+
 # Hourly (diurnal) statistical profile of the weather variables and of the pollutants
 diurnal_weather = station.weather_profile("time")
 diurnal_pollutants = station.pollutant_profile("time")
