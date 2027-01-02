@@ -217,6 +217,13 @@ class Station:
         suspect = (self.df['radiacion_solar'] == 0) & (self.df['sun_elevation'] > SUN_ELEV_THRESHOLD)
         self.df.loc[suspect, 'radiacion_solar'] = pd.NA
 
+        # PART 3: Cleaning the radiation reported at night
+        NIGHT_ELEVATION = -6  # degrees, there is no useful sunlight below this
+        NIGHT_RADIATION = 5   # small readings at night are normal sensor noise
+
+        suspect = (self.df['radiacion_solar'] > NIGHT_RADIATION) & (self.df['sun_elevation'] < NIGHT_ELEVATION)
+        self.df.loc[suspect, 'radiacion_solar'] = pd.NA
+
 
     # This method identifies the wind speed sensor floor and turns those values into NaNs
     # It then also turns the wind direction of the corresponding values to NaNs

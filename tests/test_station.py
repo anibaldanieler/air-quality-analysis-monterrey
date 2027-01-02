@@ -329,5 +329,19 @@ class StationTest(unittest.TestCase):
             self.station.fill_gaps('direccion_viento')
 
 
+    def test_radiation_at_night_is_removed(self):
+        df = self.station.df.set_index('datetime')
+        raw = self.raw.set_index('datetime')['radiacion_solar']
+        self.assertEqual(raw['2025-12-17 00:00:00'], 79)
+        self.assertTrue(np.isnan(df.loc['2025-12-17 00:00:00', 'radiacion_solar']))
+        night = df['sun_elevation'] < -6
+        self.assertLessEqual(df.loc[night, 'radiacion_solar'].max(), 5)
+        # Normal night readings and daylight are kept
+        self.assertGreater((df.loc[night, 'radiacion_solar'] == 0).sum(), 3000)
+        kept = df.loc[df['sun_elevation'] > 10, 'radiacion_solar']
+        measured = raw.reindex(kept.index)
+        self.assertEqual(kept.notna().sum(), (measured > 0).sum())
+
+
 if __name__ == '__main__':
     unittest.main()
