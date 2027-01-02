@@ -232,5 +232,16 @@ class StationTest(unittest.TestCase):
         self.assertTrue(pd.Timestamp('2025-05-31') <= jumps['datetime'].item() <= pd.Timestamp('2025-06-16'))
 
 
+    def test_profiles_cover_their_own_variables(self):
+        df = self.station.df
+        for profile, columns in ((self.station.weather_profile, Station.LINEAR_METEOROLOGICAL_COLUMNS),
+                                 (self.station.pollutant_profile, Station.POLLUTANT_COLUMNS)):
+            result = profile('Month')
+            self.assertEqual(list(result.columns.get_level_values(0).unique()), columns)
+            july = df.loc[df['month'] == 7, columns[0]]
+            self.assertAlmostEqual(result.loc[7, (columns[0], 'mean')], july.mean())
+            self.assertEqual(len(profile(['season', 'time'])), 4 * 24)
+
+
 if __name__ == '__main__':
     unittest.main()

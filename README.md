@@ -73,12 +73,13 @@ station = Station(
     alt=636,
 )
 
-# Hourly (diurnal) statistical profile of every variable
-diurnal = station.profile("time")
+# Hourly (diurnal) statistical profile of the weather variables and of the pollutants
+diurnal_weather = station.weather_profile("time")
+diurnal_pollutants = station.pollutant_profile("time")
 
 # Seasonal profile, or a combined grouping
-seasonal = station.profile("season")
-diurnal_by_season = station.profile(["season", "time"])
+seasonal = station.weather_profile("season")
+diurnal_by_season = station.pollutant_profile(["season", "time"])
 
 # Wind rose (frequency by direction and speed)
 rose = station.wind_rose(sectors=16, speed_bands=4)

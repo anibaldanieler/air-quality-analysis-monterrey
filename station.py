@@ -385,16 +385,25 @@ class Station:
 
     # ————————————————————————— ANALYSIS METHODS BEGIN HERE —————————————————————————————————————————
 
-    # This method generates a profile of general statistics including: count, mean, std, sem,
-    # median, iqr, min, and max, aggregated based on the groupby value which allows values of
-    # time (hh:mm), date, week, month, and season
-    def profile(self, groupby):
+    # This method generates a profile of general statistics for the linear meteorological variables
+    # including: count, mean, std, sem, median, iqr, min, and max, aggregated based on the groupby
+    # value which allows values of time (hh:mm), date, weekday, month, and season
+    def weather_profile(self, groupby):
+        return self._profile(groupby, self.LINEAR_METEOROLOGICAL_COLUMNS)
+
+
+    # This method generates the same profile as weather_profile for the pollutants
+    def pollutant_profile(self, groupby):
+        return self._profile(groupby, self.POLLUTANT_COLUMNS)
+
+
+    # This helper generates the profile of the given measurement columns
+    def _profile(self, groupby, measurement_columns):
 
         # 1. Validate/lowercase the column arguments
         groupby = self.validate_lower(groupby)
 
         # 2. Create a dataframe of the measurement columns and the grouby columns
-        measurement_columns = self.LINEAR_METEOROLOGICAL_COLUMNS
         df = self.df[groupby + measurement_columns]
 
         # 3. Create the profile for the selected time column
