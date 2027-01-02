@@ -377,5 +377,38 @@ class StationTest(unittest.TestCase):
         self.assertTrue((station.stagnation('ozono', n_boot=20)['Events']['hours'] == 3).all())
 
 
+    def test_cycles_finds_planted_periods(self):
+        rng = np.random.default_rng(0)
+        hours = np.arange(len(self.station.df))
+        values = np.sin(2 * np.pi * hours / 24) + 0.5 * np.sin(2 * np.pi * hours / 168) + rng.normal(size=len(hours))
+        values[rng.random(len(hours)) < 0.2] = np.nan
+        data = self.station.df.assign(ozono=values)
+        result = self.station.cycles('ozono', data=data)
+        found = result['Cycles']['period_hours'].to_numpy()
+        self.assertEqual(len(found), 2)
+        self.assertAlmostEqual(found[0], 24, delta=0.1)
+        self.assertAlmostEqual(found[1], 168, delta=2)
+        self.assertGreater(result['Autocorrelation'].loc[24, 'ozono'], result['Autocorrelation'].loc[12, 'ozono'])
+
+    def test_time_lags_finds_a_planted_delay(self):
+        rng = np.random.default_rng(0)
+        # A wind with strong memory, and ozone that follows its changes 3 hours later
+        wind = np.zeros(len(self.station.df))
+        noise = rng.normal(size=(2, len(wind)))
+        for i in range(1, len(wind)):
+            wind[i] = 0.95 * wind[i - 1] + noise[0, i]
+        ozone = -np.roll(wind, 3) + noise[1]
+        ozone[:3] = np.nan
+        data = self.station.df.assign(velocidad_viento=wind, ozono=ozone)
+        result = self.station.time_lags(['velocidad_viento'], ['ozono'], max_lag=6, n_boot=100, data=data)
+        strongest = result['Strongest Lag'].iloc[0]
+        self.assertEqual(strongest['lag'], 3)
+        self.assertLess(strongest['correlation'], 0)
+        self.assertLess(result['Models']['Memory Left'].iloc[0], 0.1)
+        # Before prewhitening every lag looks related, after it only the lags near the real one do
+        self.assertTrue((result['Before Prewhitening'].abs() > 0.5).all(axis=None))
+        self.assertLess(result['Correlations'].loc[-6:0].abs().max().item(), 0.1)
+
+
 if __name__ == '__main__':
     unittest.main()

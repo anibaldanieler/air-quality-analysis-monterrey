@@ -3,6 +3,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import scipy as sp
 import warnings
+from statsmodels.tsa.arima.model import ARIMA
 from collections import namedtuple
 import pvlib
 
@@ -1580,6 +1581,217 @@ class Station:
         for column in ['start', 'end']:
             events[column] = self.df['datetime'].to_numpy()[events[column].to_numpy(dtype=int)]
         return {'Events': events, **results}
+
+
+    # This method finds the cycles that repeat in each variable and how long it remembers its past:
+    #   - Cycles: a Lomb-Scargle periodogram, which works with missing hours. Share is the fraction
+    #     of the variance explained by a wave with that period, and Strength is how many times it
+    #     is above the limit for random peaks
+    #   - Autocorrelation: how similar the variable is to itself some hours before
+    #   - Memory: hours until the autocorrelation drops below 1/e (about 0.37)
+    # Use the cleaned data to find the cycles. Pass the output of anomalies as data to get the
+    # memory without the daily cycle.
+    #
+    # Pitfalls:
+    #   - A cycle that is not a smooth wave also gives peaks at its fractions. 12 and 8 hours
+    #     usually describe the shape of the day, they are not separate cycles
+    #   - Cycles need at least 3 repetitions, so one year of data cannot show the yearly cycle
+    #   - It assumes that the cycles are the same during the whole record
+    def cycles(self, columns=POLLUTANT_COLUMNS, alpha=0.05, max_lag=168, data=None):
+        SHORTEST_PERIOD = 4  # hours
+        REPETITIONS = 3      # times a cycle has to fit in the record
+
+        # 1. Validate/lowercase the column arguments
+        columns = self.validate_lower(columns)
+        df = self._analysis_data(data)
+
+        # 2. Choose the periods to test: the ones that fit a whole number of times in the record
+        n_hours = len(df)
+        repetitions = np.arange(REPETITIONS, n_hours // SHORTEST_PERIOD + 1)
+        periods = n_hours / repetitions
+
+        cycles = []
+        autocorrelation = pd.DataFrame(index=pd.RangeIndex(1, max_lag + 1, name='lag'), columns=columns, dtype=float)
+        for column in columns:
+            values = df[column].to_numpy(dtype=float)
+            valid = ~np.isnan(values)
+            if valid.sum() < 2 or np.nanstd(values) == 0:
+                continue
+
+            # ————————————————————————————————— Cycles —————————————————————————————————
+            # 3. Get the share of the variance explained by each period
+            power = sp.signal.lombscargle(
+                np.flatnonzero(valid).astype(float), values[valid] - values[valid].mean(),
+                2 * np.pi / periods, normalize=True
+            )
+
+            # 4. Get the limit for random peaks. A variable with memory has more power in the long
+            #    periods, so each period is compared with the median of the periods around it. The
+            #    power of random data follows an exponential distribution, which gives the limit
+            background = np.array([
+                np.median(power[(repetitions >= r / 1.5) & (repetitions <= r * 1.5)]) for r in repetitions
+            ])
+            limit = background / np.log(2) * np.log(len(periods) / alpha)
+            strength = power / limit
+
+            # 5. Keep the strongest peak, discard the periods next to it, and repeat
+            remaining = np.where(strength > 1, power, 0)
+            while remaining.max() > 0:
+                k = remaining.argmax()
+                cycles.append({
+                    'variable': column,
+                    'period_hours': periods[k],
+                    'share': power[k],
+                    'strength': strength[k],
+                })
+                remaining[np.abs(periods - periods[k]) < 0.05 * periods[k]] = 0
+
+            # ————————————————————————————————— Memory —————————————————————————————————
+            # 6. Get the autocorrelation, pandas leaves out the pairs with missing hours
+            autocorrelation[column] = [df[column].autocorr(lag) for lag in autocorrelation.index]
+
+        # 7. Get the first lag below 1/e, NaN if it never gets there
+        below = autocorrelation < 1 / np.e
+        memory = below.idxmax().where(below.any())
+
+        return {
+            'Cycles': pd.DataFrame(cycles, columns=['variable', 'period_hours', 'share', 'strength']),
+            'Autocorrelation': autocorrelation,
+            'Memory': memory,
+        }
+
+
+    # This helper gets the correlation between y and x some hours before, for every lag and every
+    # row of day_counts (how many times each day is counted)
+    @staticmethod
+    def _lag_correlations(x, y, lags, day_counts):
+        results = np.empty((len(day_counts), len(lags)))
+        for j, lag in enumerate(lags):
+
+            # 1. Move x so that each row has y and the value of x from lag hours before
+            moved = pd.Series(x).shift(lag).to_numpy()
+            valid = ~(np.isnan(moved) | np.isnan(y))
+            a, b = np.where(valid, moved, 0), np.where(valid, y, 0)
+
+            # 2. Add up each day, then each replicate
+            parts = np.stack([valid, a, b, a * a, b * b, a * b]).astype(float)
+            n, sa, sb, saa, sbb, sab = (day_counts @ parts.reshape(6, -1, 24).sum(axis=2).T).T
+
+            # 3. Get the correlation from the sums
+            with np.errstate(invalid='ignore', divide='ignore'):
+                results[:, j] = (n * sab - sa * sb) / np.sqrt((n * saa - sa ** 2) * (n * sbb - sb ** 2))
+        return results
+
+
+    # This method finds how many hours a pollutant takes to respond to a driver (e.g. the wind). A
+    # positive lag means that the driver changed first. Two variables with memory look related at
+    # many lags only because each one resembles its own past, so the memory is removed first with
+    # an ARIMA model (prewhitening):
+    #   - The model learns the memory of the driver, and only its unexpected changes are kept
+    #   - The same model is applied to the pollutant, which keeps the relationship between both
+    # The correlations are between ranks (Spearman), and the significance comes from the same block
+    # bootstrap as tier_2_correlation. It uses the anomalies unless other data is given.
+    #
+    # Pitfalls:
+    #   - A lag gives the order of two changes, it does not prove cause. Something else (e.g. a
+    #     cold front) can move one variable first and then the other
+    #   - The correlations are small because most of each variable is its memory, so compare the
+    #     lags with each other and not with the correlations of Tier 1 or Tier 2
+    #   - The models do not use differences (d = 0), since anomalies do not have a trend. Data with
+    #     a trend or a daily cycle should not be used here
+    #   - Check Memory Left: if it is high, the model did not remove all the memory of the driver
+    def time_lags(self, drivers=('temperatura', 'humedad_relativa', 'presion_barometrica', 'radiacion_solar',
+                                 'velocidad_viento'),
+                  responses=POLLUTANT_COLUMNS, max_lag=12, alpha=0.05, block_days=14, n_boot=1000, seed=0, data=None):
+        ORDERS = [(1, 0, 0), (2, 0, 0), (3, 0, 0), (2, 0, 1)]  # ARIMA models to try (p, d, q)
+
+        # 1. Validate/lowercase the column arguments
+        drivers = self.validate_lower(drivers)
+        responses = self.validate_lower(responses)
+        df = self.anomalies() if data is None else self._analysis_data(data)
+        df = df[list(dict.fromkeys(drivers + responses))]  # each variable once
+
+        # 2. Draw the bootstrap replicates, and a row that counts every day once for the observed
+        #    correlations
+        n_days = len(df) // 24
+        day_counts = self._draw_blocks(n_days, block_days, n_boot, seed)
+        t_df = int(np.ceil(n_days / block_days)) - 1
+        t_critical = sp.stats.t.ppf(1 - alpha / 2, t_df)
+        observed = np.ones((1, n_days))
+
+        # 3. Create the empty tables (lags x pairs) and put every variable in the same scale
+        lags = pd.RangeIndex(-max_lag, max_lag + 1, name='lag')
+        pairs = pd.MultiIndex.from_product([drivers, responses], names=['driver', 'response'])
+        tables = {name: pd.DataFrame(np.nan, index=lags, columns=pairs, dtype=float)
+                  for name in ['Correlations', 'Before Prewhitening', 'CI Lower', 'CI Upper', 'Raw p-values']}
+        scaled = (df - df.mean()) / df.std()
+        ranks = df.rank()
+
+        models = []
+        for driver in drivers:
+            x = scaled[driver].to_numpy(dtype=float)
+
+            # ———————————————————————————————— Prewhitening ————————————————————————————————
+            # 4. Fit the ARIMA models to the driver and keep the best one (lowest AIC) of those that
+            #    converged. The warnings about the starting values are not a problem
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                fits = [ARIMA(x, order=order, trend='c').fit() for order in ORDERS]
+            fits = [fit for fit in fits if fit.mle_retvals['converged']] or fits
+            model = min(fits, key=lambda fit: fit.aic)
+
+            # 5. Get the unexpected changes of the driver, and check how much memory they have left
+            driver_changes = pd.Series(np.where(np.isnan(x), np.nan, model.resid))
+            models.append({
+                'driver': driver,
+                'order': model.model.order,
+                'Memory Left': max(abs(driver_changes.autocorr(lag)) for lag in range(1, 25)),
+            })
+
+            for response in responses:
+                # 6. Apply the same model to the response
+                y = scaled[response].to_numpy(dtype=float)
+                response_changes = pd.Series(np.where(np.isnan(y), np.nan, model.apply(y).resid))
+
+                # ————————————————————————— Correlation at Each Lag ————————————————————————
+                # 7. Correlate both at every lag, in the data and in every replicate
+                a, b = driver_changes.rank().to_numpy(), response_changes.rank().to_numpy()
+                r = self._lag_correlations(a, b, lags, observed)[0]
+                replicates = self._lag_correlations(a, b, lags, day_counts)
+
+                # 8. Get the confidence intervals and p-values like in tier_2_correlation
+                limit = 1 - 1e-12
+                z = np.arctanh(np.clip(r, -limit, limit))
+                z_se = np.nanstd(np.arctanh(np.clip(replicates, -limit, limit)), axis=0, ddof=1)
+                pair = (driver, response)
+                tables['Correlations'][pair] = r
+                tables['CI Lower'][pair] = np.tanh(z - t_critical * z_se)
+                tables['CI Upper'][pair] = np.tanh(z + t_critical * z_se)
+                tables['Raw p-values'][pair] = 2 * sp.stats.t.sf(np.abs(z) / z_se, t_df)
+                tables['Before Prewhitening'][pair] = self._lag_correlations(
+                    ranks[driver].to_numpy(), ranks[response].to_numpy(), lags, observed
+                )[0]
+
+        # ————————————————————————— Multiple-Comparison Correction —————————————————————————
+        # 9. Apply the Benjamini-Yekutieli correction over all the lags and pairs
+        p_values = tables['Raw p-values'].to_numpy()
+        adjusted = np.full(p_values.shape, np.nan)
+        tested = ~np.isnan(p_values)
+        if tested.any():
+            adjusted[tested] = sp.stats.false_discovery_control(p_values[tested], method='by')
+        tables['Adjusted p-values'] = pd.DataFrame(adjusted, index=lags, columns=pairs)
+        tables['Significance Mask'] = tables['Adjusted p-values'] < alpha
+
+        # 10. Get the strongest significant lag of each pair, NaN if there is none
+        significant = tables['Correlations'].where(tables['Significance Mask'])
+        strongest = pd.DataFrame(index=pairs, columns=['lag', 'correlation'], dtype=float)
+        for pair in pairs:
+            if significant[pair].notna().any():
+                lag = significant[pair].abs().idxmax()
+                strongest.loc[pair, 'lag'] = lag
+                strongest.loc[pair, 'correlation'] = significant.loc[lag, pair]
+
+        return {'Strongest Lag': strongest, 'Models': pd.DataFrame(models).set_index('driver'), **tables}
 
 
     # ————————————————————————— ANALYSIS METHODS FINISH HERE ————————————————————————————————————————

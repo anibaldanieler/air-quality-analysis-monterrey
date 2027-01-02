@@ -113,6 +113,13 @@ ox = station.ox_profile("time")
 # How pollution builds up in light wind and clears when the wind returns
 stagnation = station.stagnation(speed_limit=1.5, data=anomalies)
 
+# Cycles that repeat in each pollutant, and how long it remembers its past
+cycles = station.cycles()
+memory = station.cycles(data=anomalies)["Memory"]
+
+# Hours that pollutants take to respond to the weather, with ARIMA prewhitening
+lags = station.time_lags()["Strongest Lag"]
+
 # Pollution rose with another estimate of where the air came from, e.g. a wind model. Here it
 # leaves out the hours after the wind sensor changed (see Known Data Issues)
 before = station.df["direccion_viento"].where(station.df["wind_direction_period"] == 0)
