@@ -269,5 +269,21 @@ class StationTest(unittest.TestCase):
         self.assertNotIn('ozono', set(station.spikes['variable']) | set(station.stuck_sensors['variable']))
 
 
+    def test_particle_check_flags_without_changing_values(self):
+        raw = self.raw.dropna(subset=['particulas_PM10', 'particulas_PM25'])
+        raw = raw[(raw['particulas_PM10'] >= 0) & (raw['particulas_PM25'] >= 0)]
+        expected = raw[raw['particulas_PM25'] > raw['particulas_PM10']]
+        conflicts = self.station.particle_conflicts
+        self.assertEqual(list(conflicts['datetime']), list(expected['datetime']))
+        np.testing.assert_array_equal(conflicts['PM10'], expected['particulas_PM10'])
+        np.testing.assert_array_equal(conflicts['PM2.5'], expected['particulas_PM25'])
+        self.assertEqual(self.station.df['is_particle_conflict'].sum(), len(expected))
+
+        # PM2.5 was 223 with normal hours around it, PM10 was 1 with about 26 around it
+        suspect = conflicts.set_index('datetime')['suspect']
+        self.assertEqual(suspect['2025-09-25 20:00:00'], 'PM2.5')
+        self.assertEqual(suspect['2025-10-05 19:00:00'], 'PM10')
+
+
 if __name__ == '__main__':
     unittest.main()

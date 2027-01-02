@@ -13,6 +13,8 @@ This project analyzes a decade of hourly meteorological and air-pollutant measur
 
 * Spike and stuck-sensor checks — flag values far outside the hours around them (`station.spikes`) and values repeated for too many hours (`station.stuck_sensors`). The values are kept, because real events such as dust storms can also look like spikes. Confirming stuck sensors with neighboring stations is pending.
 
+* Particle check — flags the hours where PM₂.₅ is higher than PM₁₀, which is physically impossible, and which of the two looks more suspect (`station.particle_conflicts`). Both values are kept.
+
 * Automated data-quality auditing — classifies each variable's missingness (station-wide outages vs. sensor-specific faults), measures outage duration and severity, and reports data completeness so downstream analyses rest on a known foundation.
 
 * Flexible statistical profiling — computes hourly, weekly, and seasonal statistical summaries (mean, median, spread, and distribution shape) through a single parameterized interface, with correct circular-statistics handling for wind direction.

@@ -39,6 +39,7 @@ class Station:
         self._wind_direction_check()
         self._spike_check()
         self._stuck_sensor_check()
+        self._particle_check()
 
     # ————————————————————————— HELPER METHODS BEGIN HERE ——————————————————————————————————————————
 
@@ -491,6 +492,39 @@ class Station:
         #       -> too few neighbors or they disagree: leave it as not confirmed
         # TODO 3. Save the decision in stuck_sensors, and turn only the confirmed values to NaNs
         return
+
+
+    # This method flags the hours where PM2.5 is higher than PM10, which is impossible since PM10
+    # includes all the PM2.5 particles. At least one of the two values is wrong
+    # It does not change the values, since one hour alone does not prove which one is wrong
+    # Instead it reports a suspect: the one furthest from its own typical value in those hours
+    def _particle_check(self):
+        pm10 = self.df['particulas_PM10']
+        pm25 = self.df['particulas_PM25']
+
+        # Create an is_particle_conflict column (missing values are never a conflict)
+        conflict = pm25 > pm10
+        self.df['is_particle_conflict'] = conflict
+
+        # Get how many times above or below its typical value each one is. The typical value is
+        # the median of the 6 hours before and after. The logarithm treats half and double as
+        # equally far, and the 1 avoids dividing by zero
+        distances = {}
+        for name, values in [('PM10', pm10), ('PM2.5', pm25)]:
+            typical = values.rolling(13, center=True, min_periods=4).median()
+            distances[name] = np.log((values + 1) / (typical + 1)).abs()
+
+        suspect = np.where(distances['PM10'] > distances['PM2.5'], 'PM10', 'PM2.5')
+        unknown = (distances['PM10'] - distances['PM2.5']).abs().fillna(0) == 0
+        suspect = pd.Series(suspect, index=self.df.index).mask(unknown, 'unknown')
+
+        # Save the list of conflicts
+        self.particle_conflicts = pd.DataFrame({
+            'datetime': self.df['datetime'],
+            'PM10': pm10,
+            'PM2.5': pm25,
+            'suspect': suspect,
+        })[conflict].reset_index(drop=True)
 
 
     # ———————————————————————— CLEANING METHODS FINISH HERE ————————————————————————————————————————
