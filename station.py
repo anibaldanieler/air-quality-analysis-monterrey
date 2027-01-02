@@ -596,14 +596,19 @@ class Station:
 
             # Find the run length that should almost never happen, from how often this variable
             # repeats its previous value
+            # Each year has its own limit, since a new sensor can have another resolution
             n = values.notna().sum()
             if n == 0:
                 continue
-            p = np.clip(repeated.sum() / n, 0.001, 0.9)
-            limit = 1 + np.log(MAX_EXPECTED / (n * (1 - p))) / np.log(p)
-            limit = max(MIN_HOURS, int(np.ceil(limit)))
+            limits = pd.Series(MIN_HOURS, index=values.index)
+            for year in self.df['year'].unique():
+                rows = self.df['year'] == year
+                n_year = max(values[rows].notna().sum(), 1)
+                p = np.clip(repeated[rows].sum() / n_year, 0.001, 0.9)
+                limit = 1 + np.log(MAX_EXPECTED / (n * (1 - p))) / np.log(p)
+                limits[rows] = max(MIN_HOURS, int(np.ceil(limit)))
 
-            found = hours >= limit
+            found = hours >= limits.groupby(run).transform('max')
             self.df.loc[found, 'is_stuck'] = True
             for _, rows in self.df[found].groupby(run[found]):
                 stuck.append({
@@ -612,7 +617,7 @@ class Station:
                     'end': rows['datetime'].iloc[-1],
                     'hours': len(rows),
                     'value': rows[col].iloc[0],
-                    'limit': limit,
+                    'limit': limits[rows.index].max(),
                 })
 
         # Save the list of stuck sensors and warn the user. A single station cannot tell a stuck
@@ -1039,9 +1044,11 @@ class Station:
         }
 
 
-    # This method fills the short gaps with a straight line between the values on each side. It
-    # returns the filled data and a table that marks which values were filled. The station's df is
-    # not changed
+    # This method fills the short gaps with the average of two estimates: a straight line between the
+    # values on each side, and a line that also follows what is normal at those hours. In a test with
+    # hidden values the average was as good as the line in gaps of 1 hour, and better in gaps of 3
+    # It returns the filled data and a table that marks which values were filled. The station's df
+    # is not changed. City.fill_gaps is better when there are other stations
     #
     # Pitfalls:
     #   - Filled values are estimates, do not count them as measurements in significance tests
@@ -1078,6 +1085,14 @@ class Station:
 
             # 5. Fill only inside the record, not before the first value or after the last one
             line = data[col].interpolate(limit_area='inside')
+            by_day = pd.DataFrame(data[col].to_numpy(dtype=float).reshape(-1, 24))
+            # The day itself is left out at every hour, so that the normal does not jump in the gap
+            window = by_day.rolling(31, center=True, min_periods=1)
+            days = window.count() - by_day.notna()
+            normal = ((window.sum() - by_day.fillna(0)) / days).where(days >= 10)
+            normal = pd.Series(normal.to_numpy().ravel(), index=data.index)
+            curve = (data[col] - normal).interpolate(limit_area='inside') + normal
+            line = (line + curve.fillna(line)) / 2
             filled[col] = short & line.notna()
             data[col] = data[col].where(~filled[col], line)
 
@@ -1089,16 +1104,21 @@ class Station:
     # over the surrounding days) and subtracts it. What is left is the anomaly: how far above or
     # below normal that hour was, in the original units. The result can be passed as the data
     # argument of tier_1_correlation and tier_2_correlation.
+    #   - The days next to each one (leave_days) are left out of its normal, so that an episode does
+    #     not count as normal. In a test, 98% of an episode of 5 days was kept (87% without this)
+    #   - The usual difference between the days of the week is also removed (remove_week)
     #
     # Pitfalls:
     #   - Shared weather remains: a hot, stagnant week raises several variables at once
     #   - Sources that repeat daily (e.g. rush hour) are mostly removed, so compare with raw data
-    #   - Episodes that last about as long as the window are partly absorbed into the normal
-    #   - The weekday-weekend difference is NOT removed, which matters between two pollutants
+    #   - Long episodes are partly absorbed into the normal (83% of one of 10 days was kept)
+    #   - The weekly routine is assumed to be the same during the whole record
     #   - Precipitation (mostly zeros) and solar radiation (zero at night) give weak anomalies
     #   - Normals near the start and end of the record come from one side only
     #   - Wind direction is an angle, so it has no anomaly and is left out
-    def anomalies(self, columns=LINEAR_METEOROLOGICAL_COLUMNS + POLLUTANT_COLUMNS, window_days=30, min_days=10):
+    def anomalies(self, columns=LINEAR_METEOROLOGICAL_COLUMNS + POLLUTANT_COLUMNS, window_days=30, min_days=10,
+                  leave_days=3, remove_week=True):
+        MIN_WEEKS = 8  # weeks of data needed to know the weekly routine
 
         # 0. Validate/lowercase the arguments
         columns = self.validate_lower(columns)
@@ -1107,8 +1127,10 @@ class Station:
             raise ValueError(f"Anomalies are not defined for: {not_linear}")
         if window_days < 2 or window_days % 2 != 0:
             raise ValueError("window_days must be an even number, half before and half after each day")
-        if not 1 <= min_days <= window_days:
-            raise ValueError("min_days must be between 1 and window_days")
+        if not 0 <= leave_days < window_days // 2:
+            raise ValueError("leave_days must be at least 0 and less than half of window_days")
+        if not 1 <= min_days <= window_days - 2 * leave_days:
+            raise ValueError("min_days must be between 1 and the days left in the window")
 
         result = pd.DataFrame(index=self.df.index)
         for column in columns:
@@ -1117,17 +1139,23 @@ class Station:
             #    works because _datetime_cleaning leaves exactly 24 rows per day
             by_day = pd.DataFrame(self.df[column].to_numpy(dtype=float).reshape(-1, 24))
 
-            # 2. Add up the same hour over the window, then take out the day itself so that an
-            #    unusual hour does not pull its own normal towards it
+            # 2. Add up the same hour over the window, then take out the day itself and the ones next
+            #    to it, so that an unusual day does not pull its own normal towards it
             window = by_day.rolling(window_days + 1, center=True, min_periods=1)
-            totals = window.sum() - by_day.fillna(0)
-            n_days = window.count() - by_day.notna()
+            near = by_day.rolling(2 * leave_days + 1, center=True, min_periods=1)
+            totals = window.sum() - near.sum().fillna(0)
+            n_days = window.count() - near.count()
 
             # 3. Get the normal, leaving it blank if there are too few days to trust it
             normal = (totals / n_days).where(n_days >= min_days)
 
             # 4. Subtract the normal and go back to a single hourly column
             result[column] = (by_day - normal).to_numpy().reshape(-1)
+
+            # 5. Subtract the usual anomaly of each weekday and hour
+            if remove_week and len(by_day) >= MIN_WEEKS * 7:
+                dates = self.df['datetime'].dt
+                result[column] -= result[column].groupby([dates.dayofweek, dates.hour]).transform('mean')
 
         return result
 
@@ -1292,6 +1320,82 @@ class Station:
         return np.array([np.bincount(d, minlength=n_days) for d in days])
 
 
+    # This helper chooses how many days each block needs, from how long the days keep resembling the
+    # ones before (automatic block length of Politis and White, 2004). If the blocks are too short
+    # the confidence intervals are too narrow: in a test with pollution that lasts for weeks, the
+    # 95% intervals with blocks of 14 days were right 74% of the time, and 92% with this one
+    # influence has one row per day and one column per statistic: how much that day pushes it. The
+    # typical length of the columns is used
+    @staticmethod
+    def _block_length(influence):
+        n = len(influence)
+        longest = max(3, min(int(3 * np.sqrt(n)), n // 8))
+        needed = max(5, int(np.ceil(np.sqrt(np.log10(n)))))  # lags in a row without memory
+        last_lag = min(int(np.ceil(np.sqrt(n))) + needed, n - 1)
+
+        lengths = []
+        for column in np.asarray(influence, dtype=float).reshape(n, -1).T:
+            x = np.nan_to_num(column - np.nanmean(column))
+            if not x.any():
+                continue
+
+            # 1. Get the memory of each lag, and the first lag where it ends
+            memory = np.array([x[:n - lag] @ x[lag:] for lag in range(last_lag + 1)]) / n
+            small = np.abs(memory / memory[0]) < 2 * np.sqrt(np.log10(n) / n)
+            ends = [lag for lag in range(1, last_lag - needed + 1) if small[lag:lag + needed].all()]
+            m = min(2 * max(ends[0] - 1, 1), last_lag) if ends else last_lag
+
+            # 2. Get the length with the smallest error
+            lags = np.arange(1, m + 1)
+            weights = np.clip(2 * (1 - lags / m), 0, 1)
+            slope = 2 * (weights * lags * memory[1:m + 1]).sum()
+            total = memory[0] + 2 * (weights * memory[1:m + 1]).sum()
+            lengths.append((1.5 * slope ** 2 / total ** 2 * n) ** (1 / 3) if total > 0 else longest)
+        return int(np.clip(np.ceil(np.median(lengths)), 3, longest)) if lengths else 3
+
+
+    # This helper draws the replicates with blocks of block_days, or with the automatic length if it is
+    # None. It returns the draws, the critical value of t, its degrees of freedom, and the length
+    def _replicates(self, influence, block_days, n_boot, seed, alpha):
+        MIN_DAYS = 28  # with less days there are not enough blocks to measure the error
+        n_days = len(influence)
+        if n_days < MIN_DAYS:
+            raise ValueError(f"The bootstrap needs at least {MIN_DAYS} days, because the record has {n_days} days")
+        if block_days is None:
+            block_days = self._block_length(influence)
+        day_counts = self._draw_blocks(n_days, block_days, n_boot, seed)
+        t_df = int(np.ceil(n_days / block_days)) - 1
+        return day_counts, sp.stats.t.ppf(1 - alpha / 2, t_df), t_df, block_days
+
+
+    # This helper gets how much each day pushes the mean of each group away from the mean of all the
+    # hours (days x groups), to choose the length of the blocks
+    @staticmethod
+    def _group_influence(values, group_idx, groups):
+        valid = ~(np.isnan(values) | np.isnan(group_idx))
+        influence = np.zeros((len(values) // 24, groups))
+        overall = np.where(valid, values - values[valid].mean(), 0) / valid.sum() if valid.any() else 0 * values
+        for group in range(groups):
+            inside = valid & (group_idx == group)
+            if inside.any():
+                push = np.where(inside, values - values[inside].mean(), 0) / inside.sum()
+                influence[:, group] = np.reshape(push - overall, (-1, 24)).sum(axis=1)
+        return influence
+
+
+    # This helper gets how many standard errors a band needs so that all the points of a curve are
+    # inside it at the same time with (1 - alpha) confidence. An interval for each point is too
+    # narrow for this, since with 24 hours one would be outside by chance
+    @staticmethod
+    def _band_width(replicates, t_critical, alpha):
+        error = np.nanstd(replicates, axis=0, ddof=1)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            distance = np.abs(replicates - np.nanmean(replicates, axis=0)) / error
+        furthest = np.nanmax(np.where(np.isfinite(distance), distance, 0), axis=1)
+        # The t-distribution accounts for having few blocks
+        return max(np.quantile(furthest, 1 - alpha) * t_critical / sp.stats.norm.ppf(1 - alpha / 2), t_critical)
+
+
     # This helper computes the correlation between x and y once per bootstrap replicate. Each row
     # of day_counts says how many times every day was drawn in that replicate. Counting the draws
     # gives the same answer as building each resampled dataset, but it is much faster
@@ -1343,8 +1447,12 @@ class Station:
     # It returns the same matrices as tier_1_correlation plus the standard errors and the
     # (1 - alpha) confidence intervals, which are per pair and not corrected for multiple
     # comparisons. This is a Tier 2 validation of the Tier 1 approximation.
+    # The length of the blocks is chosen for each pair (Block Days), unless block_days is given
+    # Any Shape is how much of b changes with a whatever the shape of the relationship is (from 0 to
+    # 1, the correlation ratio with 20 groups of a). If it is much larger than the correlation, the
+    # relationship is a curve (e.g. high on both sides) and the correlation does not show it
     def tier_2_correlation(self, cols_a=LINEAR_METEOROLOGICAL_COLUMNS, cols_b=LINEAR_METEOROLOGICAL_COLUMNS,
-                           method='spearman', alpha=0.05, block_days=14, n_boot=1000, seed=0, data=None):
+                           method='spearman', alpha=0.05, block_days=None, n_boot=1000, seed=0, data=None):
 
         # 0. Validate/lowercase the arguments like tier_1_correlation does
         cols_a = self.validate_lower(cols_a)
@@ -1358,19 +1466,10 @@ class Station:
 
         n_days = len(df) // 24
 
-        # ———————————————————————————————— Block Resampling ————————————————————————————————
-        # 1. Count how many times each day was drawn in each replicate (every variable shares the
-        #    same draws, so pairs stay aligned in time)
-        day_counts = self._draw_blocks(n_days, block_days, n_boot, seed)
-        n_blocks = int(np.ceil(n_days / block_days))
-
         # ———————————————————————————— Statistics for Each Pair ————————————————————————————
-        corr_df, se_df, lower_df, upper_df, raw_p_value_df, adjusted_p_df = [
-            pd.DataFrame(np.nan, index=cols_a, columns=cols_b, dtype=float) for _ in range(6)
+        corr_df, se_df, lower_df, upper_df, raw_p_value_df, adjusted_p_df, shape_df, block_df = [
+            pd.DataFrame(np.nan, index=cols_a, columns=cols_b, dtype=float) for _ in range(8)
         ]
-        # The blocks are the independent pieces of information, so use a t-distribution with
-        # (n_blocks - 1) df to account for having only a few of them
-        t_critical = sp.stats.t.ppf(1 - alpha / 2, n_blocks - 1)
         unique_pairs = []
 
         for i, a in enumerate(cols_a):
@@ -1384,8 +1483,18 @@ class Station:
 
                 if a == b or np.isclose(abs(r), 1):
                     # A perfect correlation does not vary between replicates
-                    se, lower, upper, p = 0.0, r, r, 0.0
+                    se, lower, upper, p, length = 0.0, r, r, 0.0, np.nan
                 else:
+                    # 1. Draw the days of each replicate. The blocks are the independent pieces of
+                    #    information, so use a t-distribution with (blocks - 1) df to account for
+                    #    having only a few of them
+                    both = df[[a, b]].where(df[[a, b]].notna().all(axis=1))
+                    both = both.rank() if method == 'spearman' else both
+                    both = (both - both.mean()) / both.std()
+                    push = both[a] * both[b] - r * (both[a] ** 2 + both[b] ** 2) / 2
+                    push = push.fillna(0).to_numpy().reshape(n_days, 24).sum(axis=1)
+                    day_counts, t_critical, t_df, length = self._replicates(push, block_days, n_boot, seed, alpha)
+
                     # 2. Get the correlation in every replicate
                     replicates = self._bootstrap_correlations(
                         df[a].to_numpy(dtype=float), df[b].to_numpy(dtype=float),
@@ -1401,7 +1510,12 @@ class Station:
                     upper = np.tanh(z + t_critical * z_se)
 
                     # 5. Two-sided p-value: how many standard errors is z away from zero?
-                    p = 2 * sp.stats.t.sf(abs(z) / z_se, n_blocks - 1)
+                    p = 2 * sp.stats.t.sf(abs(z) / z_se, t_df)
+
+                # 5b. Get how much of each variable changes with the other, with any shape
+                shape_df.loc[a, b] = self._any_shape(df[a], df[b])
+                if cols_a == cols_b:
+                    shape_df.loc[b, a] = self._any_shape(df[b], df[a])
 
                 # 6. Store the results, in both halves if the matrix is symmetric
                 cells = [(a, b), (b, a)] if cols_a == cols_b else [(a, b)]
@@ -1411,6 +1525,7 @@ class Station:
                     lower_df.loc[cell] = lower
                     upper_df.loc[cell] = upper
                     raw_p_value_df.loc[cell] = p
+                    block_df.loc[cell] = length
 
                 # A variable against itself is not a test, so it is left out of the correction
                 if a == b:
@@ -1435,8 +1550,24 @@ class Station:
             "CI Upper": upper_df,
             "Raw p-values": raw_p_value_df,
             "Adjusted p-values": adjusted_p_df,
-            "Significance Mask": adjusted_p_df < alpha
+            "Significance Mask": adjusted_p_df < alpha,
+            "Any Shape": shape_df,
+            "Block Days": block_df
             }
+
+
+    # This helper gets how much of y changes with x, whatever the shape is. It divides x in groups with
+    # the same number of hours, and compares the typical rank of y in each one
+    @staticmethod
+    def _any_shape(x, y, groups=20):
+        both = pd.DataFrame({'x': x.to_numpy(), 'y': y.to_numpy()}).dropna()
+        if len(both) < 10 * groups:
+            return np.nan
+        y = both['y'].rank()
+        group = pd.qcut(both['x'].rank(), groups, labels=False, duplicates='drop')
+        explained = y.groupby(group).transform('mean').var() / y.var()
+        # Random groups also explain a little, take it out
+        return np.sqrt(max(0, 1 - (1 - explained) * (len(both) - 1) / (len(both) - group.nunique())))
 
 
     # This helper gets the mean of the values in each group (e.g. wind sectors, hours of the day)
@@ -1459,12 +1590,35 @@ class Station:
             return sums / hours, sums.sum(axis=1) / hours.sum(axis=1)
 
 
+    # This helper gets what is usual in each group of hours (e.g. 8 am in spring) if all the wind
+    # directions were equally common in all the groups
+    @staticmethod
+    def _usual_routine(values, sector, routine, sectors):
+        valid = ~np.isnan(values)
+        x, s, r = values[valid], sector[valid], routine[valid]
+        in_sector = np.maximum(np.bincount(s, minlength=sectors), 1)
+        in_routine = np.maximum(np.bincount(r, minlength=routine.max() + 1), 1)
+        effect = np.zeros(sectors)
+        for _ in range(30):
+            usual = np.bincount(r, x - effect[s], minlength=len(in_routine)) / in_routine
+            before, effect = effect, np.bincount(s, x - usual[r], minlength=sectors) / in_sector
+            effect = effect - np.average(effect, weights=in_sector)
+            if np.abs(effect - before).max() <= 1e-4 * max(x.std(), 1e-12):
+                break
+        return usual[routine]
+
+
     # This method finds which wind directions bring unusually high pollution. It computes two
     # statistics for each sector and compares each one with its value over all directions:
     #   - Pollution rose: the mean concentration when the wind comes from that sector
     #   - CPF (conditional probability function): the fraction of the sector's hours that are
     #     episodes, meaning above the given percentile of that pollutant
-    # Significance comes from the same block bootstrap as tier_2_correlation.
+    # The wind turns with the hour of the day and the season, and so does the pollution. This alone
+    # makes some directions look dirty: with the wind of another year, where the direction cannot
+    # matter, the rose of ozone was almost the same. So each statistic also has:
+    #   - Difference: how far the sector is from the others at the same hours of the day and in the
+    #     same season. This is the one that tells if the direction matters
+    # Significance is the one of Difference, from the same block bootstrap as tier_2_correlation.
     #
     # The sectors start at North and go clockwise, like in wind_rose. Pass the output of anomalies
     # as data to remove the daily and seasonal cycles. Pass direction to replace the direction
@@ -1482,11 +1636,13 @@ class Station:
     #     check that the prevailing direction does not jump (see the README for the 2025 sample)
     #   - The measured direction is local, and the mountains can bend the wind before it arrives
     #   - Calm hours have no direction and are left out, even though pollution can build up then
-    #   - A direction can stand for a type of weather (e.g. cold fronts) instead of a source
+    #   - A direction can still stand for a type of weather (e.g. cold fronts) instead of a source.
+    #     Use speed to check it: the smoke of a chimney stays with strong wind, and what comes from
+    #     the streets is higher with light wind. speed=(0, 2) uses only the hours with that wind
     #   - The mean is sensitive to extreme values, so compare it with the CPF
     #   - Sectors with few hours are unreliable, those under min_hours are left blank
     def pollution_rose(self, pollutants=POLLUTANT_COLUMNS, sectors=8, percentile=90, alpha=0.05, min_hours=100,
-                       block_days=14, n_boot=1000, seed=0, data=None, direction=None):
+                       block_days=None, n_boot=1000, seed=0, data=None, direction=None, speed=None):
 
         # 0. Validate/lowercase the arguments
         pollutants = self.validate_lower(pollutants, data)
@@ -1505,16 +1661,16 @@ class Station:
 
         # 1. Assign each hour to a sector with the same wrap trick as wind_rose, hours without a
         #    direction stay as NaN
+        if speed is not None:
+            direction = direction.where(self.df['velocidad_viento'].between(*speed))
         sector_width = 360 / sectors
         sector_idx = np.floor(((direction + sector_width / 2) % 360) / sector_width).to_numpy(dtype=float)
 
-        # 2. Draw the bootstrap replicates, and a single row that counts every day once to get the
-        #    observed statistics with the same helper
-        n_days = len(df) // 24
-        day_counts = self._draw_blocks(n_days, block_days, n_boot, seed)
-        n_blocks = int(np.ceil(n_days / block_days))
-        observed = np.ones((1, n_days))
-        t_critical = sp.stats.t.ppf(1 - alpha / 2, n_blocks - 1)
+        # 2. Number the hours of the day in each season of each year, and prepare a single row that
+        #    counts every day once to get the observed statistics with the same helper
+        dates = self.df['datetime'].dt
+        routine = pd.factorize((dates.year * 12 + dates.month) // 3 * 24 + dates.hour)[0]
+        observed = np.ones((1, len(df) // 24))
 
         # 3. Create the empty tables
         angles = pd.Index(np.arange(sectors) * sector_width, name='center_angle')
@@ -1523,7 +1679,8 @@ class Station:
         tables = {
             statistic: {
                 name: pd.DataFrame(np.nan, index=angles, columns=pollutants, dtype=float)
-                for name in [statistic, 'CI Lower', 'CI Upper', 'Raw p-values', 'Adjusted p-values']
+                for name in [statistic, 'CI Lower', 'CI Upper', 'Difference', 'Difference CI Lower',
+                             'Difference CI Upper', 'Raw p-values', 'Adjusted p-values']
             }
             for statistic in ['Mean', 'CPF']
         }
@@ -1548,27 +1705,38 @@ class Station:
 
             for statistic, x in [('Mean', values), ('CPF', episodes)]:
 
-                # 6. Get the observed statistics and their value in every replicate
+                # 6. Take out what is usual at each hour and season, without the effect of the
+                #    direction. Both are estimated in turns until they settle
+                sector = np.where(usable, sector_idx, 0).astype(int)
+                usual = self._usual_routine(np.where(usable, x, np.nan), sector, routine, sectors)
+
+                # 7. Get the observed statistics and their value in every replicate
+                push = self._group_influence(x - usual, sector_idx, sectors)[:, enough]
+                day_counts, t_critical, t_df, _ = self._replicates(push, block_days, n_boot, seed, alpha)
                 sector_means, overall = self._group_means(x, sector_idx, sectors, observed)
-                sector_reps, overall_reps = self._group_means(x, sector_idx, sectors, day_counts)
+                sector_reps, _ = self._group_means(x, sector_idx, sectors, day_counts)
                 sector_means, overall = sector_means[0], overall[0]
                 overall_df.loc[statistic, pollutant] = overall
 
-                # 7. Confidence interval of each sector (a fraction cannot leave the 0 to 1 range)
+                # 8. Confidence interval of each sector (a fraction cannot leave the 0 to 1 range)
                 margin = t_critical * np.nanstd(sector_reps, axis=0, ddof=1)
                 lower, upper = sector_means - margin, sector_means + margin
                 if statistic == 'CPF':
                     lower, upper = np.clip(lower, 0, 1), np.clip(upper, 0, 1)
 
-                # 8. Two-sided p-value: how many standard errors is the sector away from the
-                #    value over all directions?
-                difference = sector_means - overall
-                se = np.nanstd(sector_reps - overall_reps[:, None], axis=0, ddof=1)
+                # 8b. Two-sided p-value: how many standard errors is the sector away from the others
+                #     at the same hours and season?
+                same_hours, overall = self._group_means(x - usual, sector_idx, sectors, observed)
+                same_reps, overall_reps = self._group_means(x - usual, sector_idx, sectors, day_counts)
+                difference = same_hours[0] - overall[0]
+                se = np.nanstd(same_reps - overall_reps[:, None], axis=0, ddof=1)
                 with np.errstate(invalid='ignore', divide='ignore'):
-                    p = 2 * sp.stats.t.sf(np.abs(difference) / se, n_blocks - 1)
+                    p = 2 * sp.stats.t.sf(np.abs(difference) / se, t_df)
 
                 # 9. Store the results, leaving blank the sectors with too few hours
-                results = {statistic: sector_means, 'CI Lower': lower, 'CI Upper': upper, 'Raw p-values': p}
+                results = {statistic: sector_means, 'CI Lower': lower, 'CI Upper': upper, 'Raw p-values': p,
+                           'Difference': difference, 'Difference CI Lower': difference - t_critical * se,
+                           'Difference CI Upper': difference + t_critical * se}
                 for name, result in results.items():
                     tables[statistic][name][pollutant] = np.where(enough, result, np.nan)
 
@@ -1605,8 +1773,9 @@ class Station:
     #   - A higher Ox can be local production or ozone mixed down from above, it cannot tell which
     #   - NO2 emitted directly by vehicles and industry also counts as Ox
     #   - Many NO2 sensors also read other nitrogen compounds, which makes Ox too high
-    #   - The confidence intervals are for each group, not corrected for multiple comparisons
-    def ox_profile(self, groupby='time', alpha=0.05, block_days=14, n_boot=1000, seed=0):
+    #   - The confidence intervals are a band: with (1 - alpha) confidence, all the groups are inside
+    #     it at the same time
+    def ox_profile(self, groupby='time', alpha=0.05, block_days=None, n_boot=1000, seed=0):
 
         # 1. Validate/lowercase the column arguments
         groupby = self.validate_lower(groupby)
@@ -1617,24 +1786,25 @@ class Station:
         no2 = self.df['dioxido_nitrogeno'].where(both)
         variables = {'Ozone': ozone, 'NO2': no2, 'Ox': ozone + no2}
 
-        # 3. Number the groups and draw the bootstrap replicates
+        # 3. Number the groups
         groups = self.df.groupby(groupby)
         labels = groups.size().index
         group_idx = groups.ngroup().to_numpy(dtype=float)
         n_days = len(self.df) // 24
-        day_counts = self._draw_blocks(n_days, block_days, n_boot, seed)
-        t_critical = sp.stats.t.ppf(1 - alpha / 2, int(np.ceil(n_days / block_days)) - 1)
 
         # 4. Get the mean of each group, its difference from the mean of all the hours, and the
-        #    margin of error of that difference
+        #    margin of error of that difference from the bootstrap replicates
         means, differences, margins = [pd.DataFrame(index=labels) for _ in range(3)]
         for name, values in variables.items():
             values = values.to_numpy(dtype=float)
+            push = self._group_influence(values, group_idx, len(labels))
+            day_counts, t_critical, _, _ = self._replicates(push, block_days, n_boot, seed, alpha)
             group_means, overall = self._group_means(values, group_idx, len(labels), np.ones((1, n_days)))
             group_reps, overall_reps = self._group_means(values, group_idx, len(labels), day_counts)
             means[name] = group_means[0]
             differences[name] = group_means[0] - overall[0]
-            margins[name] = t_critical * np.nanstd(group_reps - overall_reps[:, None], axis=0, ddof=1)
+            replicates = group_reps - overall_reps[:, None]
+            margins[name] = self._band_width(replicates, t_critical, alpha) * np.nanstd(replicates, axis=0, ddof=1)
 
         # 5. Split the difference in ozone into its two parts. More NO2 means less ozone, so the
         #    sign of NO2 is reversed
@@ -1661,18 +1831,23 @@ class Station:
     #   - Build-up: change since the hour before the event began, for each hour of the event
     #   - Clearing: change since the last hour of the event, for each hour after it ended
     #
+    # The short events are usually different from the long ones, and only the long ones reach the last
+    # hours. So it does not average the events of each hour, it averages how much they change from
+    # one hour to the next, and adds up those changes. Each step compares an event with itself.
+    #
     # Most events happen at night, so pass the output of anomalies as data to avoid measuring the
     # normal change from day to night.
     #
     # Pitfalls:
-    #   - Only the long events reach the last hours of the build-up, and they may be different
-    #     from the short ones. Check how many events each hour has
+    #   - The last hours only have the long events. Adding up the changes corrects most of their
+    #     difference with the short ones, but not all. Check how many events each hour has
     #   - The result depends on speed_limit, so check that it holds with other limits
     #   - One hour of stronger wind splits an event in two, and a missing hour ends it
     #   - Emissions can also change during an event, it is not only the effect of the wind
     #   - One spike can dominate the mean of a few events, so repeat it without the flagged values
-    #   - The confidence intervals are for each hour, not corrected for multiple comparisons
-    def stagnation(self, pollutants=POLLUTANT_COLUMNS, speed_limit=1.5, alpha=0.05, block_days=14,
+    #   - The confidence intervals are a band: with (1 - alpha) confidence, all the hours are inside
+    #     it at the same time
+    def stagnation(self, pollutants=POLLUTANT_COLUMNS, speed_limit=1.5, alpha=0.05, block_days=None,
                    n_boot=1000, seed=0, data=None):
         MIN_HOURS = 3        # shorter runs are not events
         BUILD_UP_HOURS = 12  # hours of each event to follow
@@ -1694,12 +1869,10 @@ class Station:
             for rows in self.df.index[stagnant].groupby(run[stagnant]).values() if len(rows) >= MIN_HOURS
         ], columns=['start', 'end', 'hours']).sort_values('start', ignore_index=True)
 
-        # 4. Draw the bootstrap replicates. Each event counts as many times as the day it started,
-        #    so events stay whole and events of nearby days stay together
+        # 4. Get the day when each event started. In the bootstrap each event counts as many times as
+        #    that day, so events stay whole and events of nearby days stay together
         n_days = len(df) // 24
-        day_counts = self._draw_blocks(n_days, block_days, n_boot, seed)
-        event_counts = day_counts[:, events['start'].to_numpy(dtype=int) // 24]
-        t_critical = sp.stats.t.ppf(1 - alpha / 2, int(np.ceil(n_days / block_days)) - 1)
+        event_days = events['start'].to_numpy(dtype=int) // 24
 
         # 5. Get the rows to follow in each event (events x hours), -1 where there is nothing to
         #    follow: after the event ended, or after the wind stopped again
@@ -1727,22 +1900,31 @@ class Station:
                       for name in ['Change', 'CI Lower', 'CI Upper', 'Events']}
 
             for pollutant in pollutants:
-                # 6. Get the change of each event since its reference hour. The NaN at the end is
-                #    what the rows marked with -1 read
+                # 6. Get the change of each event from one hour to the next, starting from its
+                #    reference hour. The NaN at the end is what the rows marked with -1 read
                 values = np.append(df[pollutant].to_numpy(dtype=float), np.nan)
-                change = values[rows] - values[reference][:, None]
+                followed = np.column_stack([values[reference], values[rows]])
+                change = np.diff(followed, axis=1)
                 valid = ~np.isnan(change)
                 n_events = valid.sum(axis=0)
 
-                # 7. Average the events, in the data and in every replicate
+                # 7. Average the changes of each hour and add them up, in the data and in every
+                #    replicate
                 total = np.where(valid, change, 0)
                 with np.errstate(invalid='ignore', divide='ignore'):
                     mean = total.sum(axis=0) / n_events
-                    replicates = (event_counts @ total) / (event_counts @ valid)
-                margin = t_critical * np.nanstd(replicates, axis=0, ddof=1)
+                    push = np.where(valid, (change - mean) / np.maximum(n_events, 1), 0).cumsum(axis=1)
+                    by_day = np.zeros((n_days, rows.shape[1]))
+                    np.add.at(by_day, event_days, push)
+                    enough = n_events >= MIN_EVENTS
+                    day_counts, t_critical, _, _ = self._replicates(by_day[:, enough], block_days, n_boot, seed, alpha)
+                    event_counts = day_counts[:, event_days]
+                    replicates = ((event_counts @ total) / (event_counts @ valid)).cumsum(axis=1)
+                mean = mean.cumsum()
+                width = self._band_width(replicates[:, enough], t_critical, alpha) if enough.any() else np.nan
+                margin = width * np.nanstd(replicates, axis=0, ddof=1)
 
                 # 8. Store the results, leaving blank the hours with too few events
-                enough = n_events >= MIN_EVENTS
                 tables['Change'][pollutant] = np.where(enough, mean, np.nan)
                 tables['CI Lower'][pollutant] = np.where(enough, mean - margin, np.nan)
                 tables['CI Upper'][pollutant] = np.where(enough, mean + margin, np.nan)
@@ -1774,10 +1956,32 @@ class Station:
         return (cosine + sine) / (centered @ centered)
 
 
+    # This helper gets the part of the years where a wave has at least half of the size it has in the
+    # whole record, and is at its highest at a similar hour of its cycle. NaN if the wave is too long to
+    # repeat 3 times in a year
+    def _years_with_cycle(self, values, period):
+        if period * 3 > 365 * 24:
+            return np.nan
+        wave = np.exp(-2j * np.pi * np.arange(len(values)) / period)
+        def size(rows):
+            x, w = values[rows], wave[rows]
+            valid = ~np.isnan(x)
+            return 2 * np.mean((x[valid] - x[valid].mean()) * w[valid])
+        total = size(np.full(len(values), True))
+        found = []
+        for year in self.df['year'].unique():
+            rows = (self.df['year'] == year).to_numpy()
+            if np.sum(~np.isnan(values[rows])) >= 90 * 24:
+                # How much of the usual wave is in this year, in the same position
+                found.append((size(rows) * np.conj(total)).real >= 0.5 * np.abs(total) ** 2)
+        return np.mean(found) if found else np.nan
+
+
     # This method finds the cycles that repeat in each variable and how long it remembers its past:
     #   - Cycles: a Lomb-Scargle periodogram, which works with missing hours. Share is the fraction
     #     of the variance explained by a wave with that period, and Strength is how many times it
-    #     is above the limit for random peaks
+    #     is above the limit for random peaks. Years is the part of the years where the same wave
+    #     appears with at least half of its usual size, so a low value is not a real routine
     #   - Autocorrelation: how similar the variable is to itself some hours before
     #   - Memory: hours until the autocorrelation drops below 1/e (about 0.37)
     # Use the cleaned data to find the cycles. Pass the output of anomalies as data to get the
@@ -1787,7 +1991,7 @@ class Station:
     #   - A cycle that is not a smooth wave also gives peaks at its fractions. 12 and 8 hours
     #     usually describe the shape of the day, they are not separate cycles
     #   - Cycles need at least 3 repetitions, so one year of data cannot show the yearly cycle
-    #   - It assumes that the cycles are the same during the whole record
+    #   - It assumes that the cycles are the same during the whole record, check Years
     def cycles(self, columns=POLLUTANT_COLUMNS, alpha=0.05, max_lag=168, data=None):
         SHORTEST_PERIOD = 4  # hours
         REPETITIONS = 3      # times a cycle has to fit in the record
@@ -1831,6 +2035,7 @@ class Station:
                     'period_hours': periods[k],
                     'share': power[k],
                     'strength': strength[k],
+                    'years': self._years_with_cycle(values, periods[k]),
                 })
                 remaining[np.abs(periods - periods[k]) < 0.05 * periods[k]] = 0
 
@@ -1843,7 +2048,7 @@ class Station:
         memory = below.idxmax().where(below.any())
 
         return {
-            'Cycles': pd.DataFrame(cycles, columns=['variable', 'period_hours', 'share', 'strength']),
+            'Cycles': pd.DataFrame(cycles, columns=['variable', 'period_hours', 'share', 'strength', 'years']),
             'Autocorrelation': autocorrelation,
             'Memory': memory,
         }
@@ -1879,10 +2084,15 @@ class Station:
     #   - The same model is applied to the pollutant, which keeps the relationship between both
     # The correlations are between ranks (Spearman), and the significance comes from the same block
     # bootstrap as tier_2_correlation. It uses the anomalies unless other data is given.
+    #   - Each change is ranked among the ones of the same hour of the day, so that the hours when
+    #     everything changes more (e.g. the morning) do not create the relationship
+    #   - Without Other Drivers is the same correlation after removing what the other drivers explain
+    #     (now and up to 3 hours before). If it almost disappears, it came from them
+    #   - Strongest Lag has an interval: the lags that were the strongest in 95% of the replicates
     #
     # Pitfalls:
-    #   - A lag gives the order of two changes, it does not prove cause. Something else (e.g. a
-    #     cold front) can move one variable first and then the other
+    #   - A lag gives the order of two changes, it does not prove cause. Something that is not
+    #     measured can move one variable first and then the other
     #   - The correlations are small because most of each variable is its memory, so compare the
     #     lags with each other and not with the correlations of Tier 1 or Tier 2
     #   - The models do not use differences (d = 0), since anomalies do not have a trend. Data with
@@ -1890,7 +2100,7 @@ class Station:
     #   - Check Memory Left: if it is high, the model did not remove all the memory of the driver
     def time_lags(self, drivers=('temperatura', 'humedad_relativa', 'presion_barometrica', 'radiacion_solar',
                                  'velocidad_viento'),
-                  responses=POLLUTANT_COLUMNS, max_lag=12, alpha=0.05, block_days=14, n_boot=1000, seed=0, data=None):
+                  responses=POLLUTANT_COLUMNS, max_lag=12, alpha=0.05, block_days=None, n_boot=1000, seed=0, data=None):
         ORDERS = [(1, 0, 0), (2, 0, 0), (3, 0, 0), (2, 0, 1)]  # ARIMA models to try (p, d, q)
         FIT_HOURS = 365 * 24  # one year is enough to learn the memory of a variable
         MIN_HOURS = 30 * 24   # hours with data needed, pairs with less are left blank
@@ -1901,23 +2111,21 @@ class Station:
         df = self.anomalies() if data is None else self._analysis_data(data)
         df = df[list(dict.fromkeys(drivers + responses))]  # each variable once
 
-        # 2. Draw the bootstrap replicates, and a row that counts every day once for the observed
-        #    correlations
+        # 2. Prepare a row that counts every day once for the observed correlations
         n_days = len(df) // 24
-        day_counts = self._draw_blocks(n_days, block_days, n_boot, seed)
-        t_df = int(np.ceil(n_days / block_days)) - 1
-        t_critical = sp.stats.t.ppf(1 - alpha / 2, t_df)
         observed = np.ones((1, n_days))
+        hour = self.df['datetime'].dt.hour.to_numpy()
 
         # 3. Create the empty tables (lags x pairs) and put every variable in the same scale
         lags = pd.RangeIndex(-max_lag, max_lag + 1, name='lag')
         pairs = pd.MultiIndex.from_product([drivers, responses], names=['driver', 'response'])
         tables = {name: pd.DataFrame(np.nan, index=lags, columns=pairs, dtype=float)
-                  for name in ['Correlations', 'Before Prewhitening', 'CI Lower', 'CI Upper', 'Raw p-values']}
+                  for name in ['Correlations', 'Before Prewhitening', 'Without Other Drivers', 'CI Lower', 'CI Upper',
+                               'Raw p-values']}
         scaled = (df - df.mean()) / df.std()
         ranks = df.rank()
 
-        models = []
+        models, changes, lag_range = [], {}, {}
         for driver in drivers:
             x = scaled[driver].to_numpy(dtype=float)
 
@@ -1946,6 +2154,7 @@ class Station:
                 'Memory Left': max(abs(driver_changes.autocorr(lag)) for lag in range(1, 25)),
             })
 
+            changes[driver] = (driver_changes, {})
             for response in responses:
                 # 6. Apply the same model to the response
                 y = scaled[response].to_numpy(dtype=float)
@@ -1955,8 +2164,13 @@ class Station:
 
                 # ————————————————————————— Correlation at Each Lag ————————————————————————
                 # 7. Correlate both at every lag, in the data and in every replicate
-                a, b = driver_changes.rank().to_numpy(), response_changes.rank().to_numpy()
+                changes[driver][1][response] = response_changes
+                a = (driver_changes.groupby(hour).rank(pct=True) - 0.5).to_numpy()
+                b = (response_changes.groupby(hour).rank(pct=True) - 0.5).to_numpy()
                 r = self._lag_correlations(a, b, lags, observed)[0]
+                push = np.column_stack([pd.Series(a).shift(lag).to_numpy() * b for lag in lags])
+                push = np.nan_to_num(push - np.nanmean(push, axis=0)).reshape(n_days, 24, -1).sum(axis=1)
+                day_counts, t_critical, t_df, _ = self._replicates(push, block_days, n_boot, seed, alpha)
                 replicates = self._lag_correlations(a, b, lags, day_counts)
 
                 # 8. Get the confidence intervals and p-values like in tier_2_correlation
@@ -1964,6 +2178,8 @@ class Station:
                 z = np.arctanh(np.clip(r, -limit, limit))
                 z_se = np.nanstd(np.arctanh(np.clip(replicates, -limit, limit)), axis=0, ddof=1)
                 pair = (driver, response)
+                strongest_lags = lags.to_numpy()[np.nan_to_num(np.abs(replicates)).argmax(axis=1)]
+                lag_range[pair] = np.quantile(strongest_lags, [alpha / 2, 1 - alpha / 2], method='nearest')
                 tables['Correlations'][pair] = r
                 tables['CI Lower'][pair] = np.tanh(z - t_critical * z_se)
                 tables['CI Upper'][pair] = np.tanh(z + t_critical * z_se)
@@ -1971,6 +2187,24 @@ class Station:
                 tables['Before Prewhitening'][pair] = self._lag_correlations(
                     ranks[driver].to_numpy(), ranks[response].to_numpy(), lags, observed
                 )[0]
+
+        # 8b. Repeat the correlations without what the other drivers explain
+        for driver, (driver_changes, by_response) in changes.items():
+            others = {other: changes[other][0] for other in changes if other != driver}
+            if not others:
+                continue
+            others = pd.concat([values.shift(lag).rename(f'{other} {lag}')
+                                for other, values in others.items() for lag in range(4)], axis=1).assign(constant=1.0)
+            for response, response_changes in by_response.items():
+                usable = others.notna().all(axis=1) & driver_changes.notna() & response_changes.notna()
+                if usable.sum() < MIN_HOURS:
+                    continue
+                left = []
+                for values in (driver_changes, response_changes):
+                    weights = np.linalg.lstsq(others[usable], values[usable], rcond=None)[0]
+                    rest = (values - others.to_numpy() @ weights).where(usable)
+                    left.append((rest.groupby(hour).rank(pct=True) - 0.5).to_numpy())
+                tables['Without Other Drivers'][(driver, response)] = self._lag_correlations(*left, lags, observed)[0]
 
         # ————————————————————————— Multiple-Comparison Correction —————————————————————————
         # 9. Apply the Benjamini-Yekutieli correction over all the lags and pairs
@@ -1984,11 +2218,12 @@ class Station:
 
         # 10. Get the strongest significant lag of each pair, NaN if there is none
         significant = tables['Correlations'].where(tables['Significance Mask'])
-        strongest = pd.DataFrame(index=pairs, columns=['lag', 'correlation'], dtype=float)
+        strongest = pd.DataFrame(index=pairs, columns=['lag', 'lag lower', 'lag upper', 'correlation'], dtype=float)
         for pair in pairs:
             if significant[pair].notna().any():
                 lag = significant[pair].abs().idxmax()
                 strongest.loc[pair, 'lag'] = lag
+                strongest.loc[pair, ['lag lower', 'lag upper']] = lag_range[pair]
                 strongest.loc[pair, 'correlation'] = significant.loc[lag, pair]
 
         return {'Strongest Lag': strongest, 'Models': pd.DataFrame(models).set_index('driver'), **tables}
@@ -2023,7 +2258,7 @@ class Station:
 
     # This method estimates how much pollution is expected from the weather and the usual routine
     # (hour, weekday, season), to see what they do not explain (weather normalization)
-    #   - Expected: the typical pollution for an hour with that weather
+    #   - Expected: the mean pollution for an hour with that weather
     #   - Leftover: measured - expected, in the units of the pollutant
     #   - Ratio: measured / expected, e.g. 1.5 is 50% more than expected
     #   - Scores: fraction of the variance (of the logarithm) explained in weeks the model did not
@@ -2031,20 +2266,25 @@ class Station:
     # The model is a set of small decision trees where each one corrects the previous ones
     # (gradient boosting). It learns curves and combinations without choosing their shape.
     # Leftover and Ratio can be passed as data to the other analyses.
+    # Use slow_changes=True to look for changes that last for months (it needs 3 years). Each year is
+    # predicted from the others, so the weeks around cannot teach the model the change, and it stays
+    # in the leftovers. It is not the default because its error is larger (up to 20% in the tests)
     #
     # Pitfalls:
     #   - A leftover is not always a source, it can be weather that is not measured here (e.g. the
     #     height of the mixing layer), a holiday, or a sensor problem. Check Scores first
     #   - Sources that change with the weather (e.g. heating) count as weather
-    #   - It sees short events well, but not slow changes in the sources, since the model learns
-    #     them from the weeks around. In a test, an increase of 50% in NO2 was seen complete when
-    #     it lasted 3 days, as 26% when it lasted 14 (43% with season=False), and as 8% when it
-    #     lasted 60 (24% with season=False). Seeing slow changes needs more years
-    #   - Baseline jumps are treated as changes in the sensor. If one was a real change in the
-    #     pollution, it will not show in the leftovers
-    #   - Expected is the typical value and not the mean, so the mean of Leftover is above 0
-    def weather_model(self, pollutants=POLLUTANT_COLUMNS, season=True):
+    #   - It sees short events well, but not all of the slow changes in the sources. In a test with
+    #     increases of 50% that lasted 60 days, it saw between 43% and 77% of them, and between 61% and
+    #     82% with slow_changes=True
+    #   - With slow_changes, what lasts for a year or more counts as the level of the sensor
+    #   - Baseline jumps are treated as changes in the sensor. If one was a
+    #     real change in the pollution, it will not show in the leftovers
+    #   - The model learns the typical pollution (from the logarithm), which is lower than the mean.
+    #     Expected is corrected for this, so the mean of Leftover is close to 0
+    def weather_model(self, pollutants=POLLUTANT_COLUMNS, season=True, slow_changes=False):
         FOLDS = 5       # the weeks are divided in 5 parts, each one is predicted from the others
+        MIN_YEARS = 3   # years needed to predict each year from the others
         GAP_HOURS = 24  # hours left out next to the predicted weeks, since they are too similar
 
         # 1. Validate/lowercase the column arguments
@@ -2055,8 +2295,30 @@ class Station:
         has_weather = weather[['temperatura', 'velocidad_viento']].notna().any(axis=1).to_numpy()
         flagged = (self.df['is_spike'] | self.df['is_stuck']).to_numpy()
 
-        # 3. Assign each week to a part, alternating them so that every part has all the seasons
+        # 3. Assign each week to a part, alternating them so that every part has all the seasons. For
+        #    the slow changes each year is a part
         fold = np.arange(len(self.df)) // (24 * 7) % FOLDS
+        if slow_changes:
+            if len(self.df) < MIN_YEARS * 365 * 24:
+                raise ValueError(f"slow_changes needs at least {MIN_YEARS} years of data")
+            fold = (self.df['year'] - self.df['year'].min()).to_numpy()
+
+        # This helper predicts each part with a model that did not see it. The flagged values are not
+        # used to learn, but they do get an expected value
+        def predict(inputs, y, trees=200):
+            predicted = np.full(len(y), np.nan)
+            for part in np.unique(fold):
+                test = fold == part
+                near = sp.ndimage.binary_dilation(test, iterations=GAP_HOURS)
+                train = ~np.isnan(y) & ~near & ~flagged
+                if not train.any():
+                    continue
+                model = HistGradientBoostingRegressor(
+                    learning_rate=0.05, max_iter=trees, max_leaf_nodes=15, min_samples_leaf=40,
+                    l2_regularization=1, early_stopping=False, random_state=0
+                ).fit(inputs[train], y[train])
+                predicted[test] = model.predict(inputs[test])
+            return predicted
 
         expected = pd.DataFrame(index=self.df.index, columns=pollutants, dtype=float)
         scores = pd.DataFrame(index=pollutants, columns=['Score', 'Without Weather'], dtype=float)
@@ -2074,28 +2336,33 @@ class Station:
             jumps = self.baseline_jumps.loc[self.baseline_jumps['variable'] == pollutant, 'date']
             level = np.searchsorted(pd.to_datetime(jumps).to_numpy(), self.df['datetime'].to_numpy(), side='right')
 
-            # 6. Predict each part with a model that did not see it. The flagged values are not
-            #    used to learn, but they do get an expected value
+            # 5b. A model of another year does not know the level of this one, so it has to be removed
+            #     before: first the one of the 12 months around each hour, and then what is left in each
+            #     period between jumps, compared with a small model
+            usual = np.zeros(len(y))
+            if slow_changes:
+                usual = pd.Series(y).rolling(365 * 24, center=True, min_periods=90 * 24).median()
+                usual = usual.ffill().bfill().to_numpy()
+                left = pd.Series(y - usual - predict(calendar.join(weather), y - usual, trees=50))
+                usual = usual + left.groupby(level).transform('median').fillna(0).to_numpy()
+                level = 0
+                y = y - usual
+
+            # 6. Predict the pollution with the calendar alone and with the weather
             for name, inputs in [('Without Weather', calendar), ('Score', calendar.join(weather))]:
-                inputs = inputs.assign(level=level)
-                predicted = np.full(len(y), np.nan)
-                for part in range(FOLDS):
-                    test = fold == part
-                    near = sp.ndimage.binary_dilation(test, iterations=GAP_HOURS)
-                    train = measured & ~near & ~flagged
-                    model = HistGradientBoostingRegressor(
-                        learning_rate=0.05, max_iter=200, max_leaf_nodes=15, min_samples_leaf=40,
-                        l2_regularization=1, early_stopping=False, random_state=0
-                    ).fit(inputs[train], y[train])
-                    predicted[test] = model.predict(inputs[test])
+                predicted = predict(inputs.assign(level=level), y)
 
                 # 7. Compare the error with the variance, using the same hours for both models
                 used = measured & has_weather
                 error = np.mean((y[used] - predicted[used]) ** 2)
                 scores.loc[pollutant, name] = 1 - error / np.var(y[used])
 
-            # 8. Return to the original units, leaving blank the hours without weather
-            expected[pollutant] = np.where(has_weather, np.exp(predicted), np.nan)
+            # 8. Return to the original units, leaving blank the hours without weather. The typical
+            #    value is lower than the mean, so it is raised until both means are the same
+            used = used & ~flagged
+            typical = np.exp(predicted + usual)
+            correction = values.to_numpy()[used].mean() / typical[used].mean()
+            expected[pollutant] = np.where(has_weather, typical * correction, np.nan)
 
         return {
             'Expected': expected,
@@ -2111,7 +2378,8 @@ class Station:
     #   - fine_fraction: PM2.5 / PM10
     # Each hour is then classified as coarse, mixed, or fine with its fine_fraction
     # It returns the hours and the percentage of them in each type, for all the hours and for the
-    # ones with the most PM10 (the top 5% of the record)
+    # ones with the most PM10 (the top 5% of the record). Sure is the percentage of the hours of each
+    # type that would stay in it with the usual error of both sensors (sensor_error)
     #
     # Pitfalls:
     #   - Both sensors have errors, so the difference between them has more error than each one
@@ -2119,7 +2387,7 @@ class Station:
     #   - If one sensor loses calibration the fine_fraction changes as if the source had changed,
     #     so compare the years before trusting a trend
     #   - The particle conflicts, the spikes, and the stuck values are left out
-    def particle_split(self, coarse_limit=0.25, fine_limit=0.5, top=0.05):
+    def particle_split(self, coarse_limit=0.25, fine_limit=0.5, top=0.05, sensor_error=0.1):
         MIN_PM10 = 10  # µg/m³, below this the fraction is mostly sensor error
 
         # 1. Leave out the hours that cannot be trusted
@@ -2140,19 +2408,60 @@ class Station:
             labels=['coarse', 'mixed', 'fine'], include_lowest=True
         )
 
+        # 3b. Check if the type would change with the error of both sensors
+        error = hours['fine_fraction'] * sensor_error * np.sqrt(2)
+        edges = pd.Series(np.inf, index=hours.index)
+        for limit in (coarse_limit, fine_limit):
+            edges = np.minimum(edges, (hours['fine_fraction'] - limit).abs())
+        hours['sure'] = (edges > error).where(hours['fine_fraction'].notna())
+
         # 4. Get the percentage of each type, in all the hours and in the ones with the most PM10
         most_polluted = pm10 >= pm10[~unreliable].quantile(1 - top)
         summary = pd.DataFrame({
             'All Hours': hours['type'].value_counts(normalize=True, sort=False) * 100,
             'Most Polluted': hours.loc[most_polluted, 'type'].value_counts(normalize=True, sort=False) * 100,
+            'Sure': hours['sure'].astype(float).groupby(hours['type'], observed=False).mean() * 100,
         })
 
         return {'Hours': hours, 'Summary': summary}
 
 
+    # This helper gets the runs of hours above a limit, joining the ones separated by up to max_gap
+    # hours. It returns the first and last row of each run, and its highest value
+    @staticmethod
+    def _runs_above(values, limit, max_gap, min_hours):
+        high = np.flatnonzero(np.nan_to_num(values, nan=-np.inf) > limit)
+        if len(high) == 0:
+            return np.array([], dtype=int), np.array([], dtype=int), np.array([])
+        new = np.flatnonzero(np.diff(high) > max_gap + 1) + 1
+        starts = np.append(0, new)
+        first, last = high[starts], high[np.append(new, len(high)) - 1]
+        peak = np.maximum.reduceat(values[high], starts)
+        long = last - first + 1 >= min_hours
+        return first[long], last[long], peak[long]
+
+
+    # This helper makes random series with the same spread and memory as the usual hours of a
+    # variable (autoregressive model of 3 hours), missing in the same hours
+    @staticmethod
+    def _random_like(values, spread, repetitions, rng):
+        LAGS = 3
+        usual = values.where(values.abs() <= 3 * spread)
+        memory = np.array([1] + [usual.autocorr(lag) for lag in range(1, LAGS + 1)])
+        weights = np.linalg.solve(sp.linalg.toeplitz(memory[:LAGS]), memory[1:])
+        noise = spread * np.sqrt(max(1 - weights @ memory[1:], 1e-12))
+        start = 500  # hours to forget how the series started
+        for _ in range(repetitions):
+            series = sp.signal.lfilter([1], np.append(1, -weights), rng.normal(scale=noise, size=len(values) + start))
+            yield np.where(values.isna(), np.nan, series[start:])
+
+
     # This method makes a list of the pollution events: the times with much more pollution than
     # expected from the weather and the routine. It uses the Ratio of weather_model, pass it as
     # ratio if it was already calculated, since it takes around a minute with many years
+    # By Chance is how many increases at least as long and as strong are expected in the whole record
+    # if nothing special happened. It comes from random series with the same spread and memory as the
+    # usual hours. Below 1 it is hard to explain by chance, above 1 it can be just the noise
     # For each event it gets when it was, which pollutants went up and how much, the conditions
     # during it, and a possible type:
     #   - check sensor: most of its values are flagged (spike, stuck, or particle conflict)
@@ -2165,6 +2474,8 @@ class Station:
     #
     # Pitfalls:
     #   - The type is only a first guess from simple rules, it does not prove the source
+    #   - By Chance assumes that the usual hours follow a normal distribution (in the logarithm). It
+    #     is for one pollutant, so with 6 pollutants there are 6 times more chances
     #   - Two pollutants can go up at the same time by chance. In 2025 the pollutants matched 80
     #     times, and around 24 would be expected by chance
     #   - The limits are relative to each pollutant, so there are always some events. Look first at
@@ -2185,6 +2496,7 @@ class Station:
         MIN_RATIO = 1.5   # times the expected pollution
         MIN_HOURS = 3     # shorter events are left out
         MAX_GAP = 2       # hours below the limit, or missing, that do not end an event
+        RANDOM_SERIES = 20  # random series used to get the increases by chance
         MIN_SHARED = 0.5  # part of the longest one that two pollutants need to share to be one event
 
         # 1. Get how many times the expected pollution was measured
@@ -2192,6 +2504,7 @@ class Station:
             ratio = self.weather_model(pollutants)['Ratio']
         pollutants = self.validate_lower(pollutants, ratio)
 
+        rng = np.random.default_rng(0)
         increases = []  # one row for each time that one pollutant went up
         times_expected = pd.DataFrame(index=self.df.index, columns=pollutants, dtype=float)
         for pollutant in pollutants:
@@ -2204,18 +2517,23 @@ class Station:
             # 3. Mark the hours far from the normal spread (from the median, so that the events do
             #    not increase it)
             spread = 1.4826 * difference.abs().median()
-            high = difference > max(SPREADS * spread, np.log(MIN_RATIO))
+            limit = max(SPREADS * spread, np.log(MIN_RATIO))
 
             # 4. Join the hours separated by short gaps, and leave out the short runs
-            run = (high != high.shift()).cumsum()
-            length = run.map(run.value_counts())
-            inside = (run > 1) & (run < run.iloc[-1])
-            high = high | (~high & inside & (length <= MAX_GAP))
-            run = (high != high.shift()).cumsum()
-            for rows in self.df.index[high].groupby(run[high]).values():
-                if len(rows) >= MIN_HOURS:
-                    increases.append({'pollutant': pollutant, 'first': rows[0], 'last': rows[-1]})
-        increases = pd.DataFrame(increases, columns=['pollutant', 'first', 'last'])
+            first, last, peak = self._runs_above(difference.to_numpy(), limit, MAX_GAP, MIN_HOURS)
+
+            # 4b. Do the same in random series, and count the increases that are as long and strong
+            hours, peaks = [], []
+            for values in self._random_like(difference, spread, RANDOM_SERIES, rng):
+                start, end, highest = self._runs_above(values, limit, MAX_GAP, MIN_HOURS)
+                hours.append(end - start + 1)
+                peaks.append(highest)
+            hours, peaks = np.concatenate(hours), np.concatenate(peaks)
+            for k in range(len(first)):
+                as_large = (hours >= last[k] - first[k] + 1) & (peaks >= peak[k])
+                increases.append({'pollutant': pollutant, 'first': first[k], 'last': last[k],
+                                  'by_chance': as_large.sum() / RANDOM_SERIES})
+        increases = pd.DataFrame(increases, columns=['pollutant', 'first', 'last', 'by_chance'])
         increases = increases.sort_values('first', ignore_index=True)
 
         # 5. The pollutants that went up during mostly the same hours are one event. Each increase
@@ -2250,6 +2568,7 @@ class Station:
                 'pollutants': involved,
                 'strongest': increase.idxmax(),
                 'times_expected': increase.max(),
+                'by_chance': group['by_chance'].min(),
                 'fine_fraction': fine_fraction[index].median(),
                 'wind_speed': speed[index].mean(),
                 'wind_direction': np.rad2deg(np.arctan2(y, x)) % 360,
@@ -2260,8 +2579,8 @@ class Station:
             })
             events[-1]['possible_type'] = self._event_type(events[-1])
 
-        columns = ['start', 'end', 'hours', 'pollutants', 'strongest', 'times_expected', 'fine_fraction',
-                   'wind_speed', 'wind_direction', 'direction_steadiness', 'humidity', 'rain',
+        columns = ['start', 'end', 'hours', 'pollutants', 'strongest', 'times_expected', 'by_chance',
+                   'fine_fraction', 'wind_speed', 'wind_direction', 'direction_steadiness', 'humidity', 'rain',
                    'flagged_hours', 'possible_type']
         return pd.DataFrame(events, columns=columns).sort_values('start', ignore_index=True)
 
@@ -2408,13 +2727,49 @@ class Station:
         #    original ones (the order with the most similar shares)
         replicates = np.empty((n_boot, *shares.shape))
         orders = [list(order) for order in itertools.permutations(range(sources))]
-        day_counts = self._draw_blocks(len(values) // 24, block_days, n_boot, seed)
+        measured = np.where(weights > 0, values, np.nan).reshape(-1, 24 * values.shape[1])
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')  # days without data
+            by_day = np.nanmean(measured, axis=1, keepdims=True)
+        day_counts = self._replicates(by_day, block_days, n_boot, seed, 0.05)[0]
         for b in range(n_boot):
             _, F, _ = self._pmf_fit(values, weights, random_profiles(), np.repeat(day_counts[b], 24).astype(float))
             replicate = shares_of(F)
             replicates[b] = replicate[min(orders, key=lambda order: np.abs(replicate[order] - shares).sum())]
 
         return contributions, profiles, shares, error, replicates
+
+
+    # This helper gets how much the shares can change without making the fit worse. Two sources can be
+    # mixed and still explain the data almost as well (rotational ambiguity), and the bootstrap
+    # does not see it, because every replicate chooses the same mix. It mixes each pair of sources in
+    # many proportions, and keeps the ones where the error grows less than max_error
+    def _pmf_rotations(self, values, weights, profiles, shares, max_error):
+        MAX_HOURS = 6000  # hours used, more do not change the result
+        AMOUNTS = np.linspace(-0.6, 0.6, 17)
+
+        rows = np.flatnonzero(weights.any(axis=1))
+        rows = rows[::max(1, len(rows) // MAX_HOURS)]
+        x, w = values[rows], weights[rows]
+        def error_of(F):
+            G = self._pmf_contributions(x, w, F)
+            return (w * (G @ F - x) ** 2).sum(), G.mean(axis=0)
+
+        best, _ = error_of(profiles)
+        lower, upper = shares.copy(), shares.copy()
+        for i, j in itertools.combinations(range(len(profiles)), 2):
+            for a, b in itertools.product(AMOUNTS, AMOUNTS):
+                mixed = profiles.copy()
+                mixed[i], mixed[j] = profiles[i] + a * profiles[j], profiles[j] + b * profiles[i]
+                mixed = mixed.clip(min=0)
+                if not mixed.any(axis=1).all():
+                    continue
+                error, amounts = error_of(mixed)
+                if error <= (1 + max_error) * best:
+                    new = mixed * amounts[:, None]
+                    new = new / np.maximum(new.sum(axis=0), 1e-12)
+                    lower, upper = np.minimum(lower, new), np.maximum(upper, new)
+        return lower, upper
 
 
     # This helper fits PMF to each year alone, and gets how much the shares change between years
@@ -2443,7 +2798,7 @@ class Station:
     #   - Lone Sources: sources that only explain one pollutant. These are not sources, they are a
     #     sign of using too many
     # Choose the most sources that are still stable and similar between years
-    def pmf_choice(self, pollutants=PMF_COLUMNS, max_sources=3, error=0.15, block_days=14, n_boot=20, seed=0):
+    def pmf_choice(self, pollutants=PMF_COLUMNS, max_sources=3, error=0.15, block_days=None, n_boot=20, seed=0):
         MAX_CHANGE = 0.25  # a source is found again if its shares change less than this
         LONE_SHARE = 0.25  # a pollutant counts if the source explains at least this much of it
         MIN_YEAR = 180 * 24  # hours with data to use a year alone
@@ -2470,6 +2825,8 @@ class Station:
     # proportions (its profile), and only its strength changes with the hour (its contribution)
     # No source can be negative, and uncertain values count less. It returns:
     #   - Shares: fraction of each pollutant that comes from each source, with confidence intervals
+    #   - Rotation: range of the shares that explain the data almost as well (the error grows less than
+    #     1%). A share with a wide range is not known, even if its confidence interval is narrow
     #   - Profiles: amount of each pollutant in the mean hour, in the units of the pollutant
     #   - Contributions: strength of each source in each hour, 1 is its mean. Pass it as data to
     #     pollution_rose, cycles, or stagnation to know where and when each source appears
@@ -2492,8 +2849,10 @@ class Station:
     #     Repeat it with other values of error: the shares that change a lot are not reliable
     #   - The sudden changes of the sensors (see baseline_jumps) are not corrected, and can be
     #     confused with changes of the sources
-    #   - The confidence intervals only cover the days sampled, not these assumptions
-    def pmf(self, sources=2, pollutants=PMF_COLUMNS, error=0.15, alpha=0.05, block_days=14, n_boot=100, seed=0):
+    #   - The confidence intervals only cover the days sampled, and the rotation range the mix of the
+    #     sources. None of them covers these assumptions
+    def pmf(self, sources=2, pollutants=PMF_COLUMNS, error=0.15, alpha=0.05, block_days=None, n_boot=100, seed=0):
+        MAX_ERROR = 0.01  # how much the error can grow in the rotation range
 
         # 1. Validate/lowercase the arguments
         pollutants = self.validate_lower(pollutants)
@@ -2505,6 +2864,10 @@ class Station:
         contributions, profiles, shares, fit_error, replicates = self._pmf_solve(
             values, weights, sources, 5, block_days, n_boot, seed
         )
+
+        # 2b. Get the range of the shares that fit almost as well
+        amounts = contributions[weights.any(axis=1)].mean(axis=0)
+        rotation = self._pmf_rotations(values, weights, profiles * amounts[:, None], shares, MAX_ERROR)
 
         # 3. Name the sources by their size and leave blank the hours that were not used
         names = pd.Index([f'source_{j + 1}' for j in range(sources)], name='source')
@@ -2522,6 +2885,8 @@ class Station:
             'Shares': pd.DataFrame(shares, index=names, columns=pollutants),
             'CI Lower': pd.DataFrame(lower, index=names, columns=pollutants),
             'CI Upper': pd.DataFrame(upper, index=names, columns=pollutants),
+            'Rotation Lower': pd.DataFrame(rotation[0], index=names, columns=pollutants),
+            'Rotation Upper': pd.DataFrame(rotation[1], index=names, columns=pollutants),
             'Profiles': profiles,
             'Contributions': contributions,
             'Error': fit_error / (weights > 0).sum(),

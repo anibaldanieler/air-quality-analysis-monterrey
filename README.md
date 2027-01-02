@@ -75,6 +75,10 @@ city.stations[148].df
 city.clean[148].pollution_rose()
 city.table("ozono", clean=True)  # one column per station
 
+# Gaps and means that use the other stations
+filled = city.fill_gaps()[148]["Data"]
+city.balanced_mean(groupby="year")["Balanced Mean"]
+
 # What all the stations share (regional) and what each one adds (local)
 parts = city.regional_local()
 parts["Difference"]  # how much each station adds compared with the average station
@@ -154,7 +158,7 @@ direction = station.circular_direction("time")
 # Correlations: quick significance estimate (Tier 1) and block-bootstrap validation (Tier 2)
 pairs = (station.POLLUTANT_COLUMNS, station.LINEAR_METEOROLOGICAL_COLUMNS)
 quick = station.tier_1_correlation(*pairs)
-validated = station.tier_2_correlation(*pairs, block_days=14)
+validated = station.tier_2_correlation(*pairs)  # the length of the blocks is automatic
 
 # Same correlations after removing the usual daily and seasonal cycles
 anomalies = station.anomalies(window_days=30)
@@ -199,12 +203,12 @@ rose_before = station.pollution_rose(data=anomalies, direction=before)
 ```
 
 ## Interpreting Anomalies
-An anomaly is how far a measurement is from normal for its hour and time of year, where normal is the mean of the same hour over the 15 days before and the 15 days after. Correlating anomalies removes links that exist only because two variables follow the same clock or calendar. Some pitfalls to keep in mind:
+An anomaly is how far a measurement is from normal for its hour and time of year, where normal is the mean of the same hour over the 15 days before and the 15 days after, without the 3 days next to it, so that an episode does not count as normal. Correlating anomalies removes links that exist only because two variables follow the same clock or calendar. Some pitfalls to keep in mind:
 
 * **Shared weather remains.** A hot, stagnant week raises several variables at once, so a correlation between anomalies is still not proof of cause.
 * **Regular sources are mostly removed.** Rush-hour traffic is part of the normal day. Compare raw and anomaly results instead of replacing one with the other.
-* **The window is a choice.** Episodes that last about as long as the window are partly absorbed into the normal. Check that conclusions hold with other windows (e.g. 20 and 46 days).
-* **Weekends are not corrected.** In the 2025 sample, NOₓ is about 17% lower on weekends. This changes the correlations little (by 0.05 at most), but it can link two pollutants that share traffic as a source.
+* **The window is a choice.** Long episodes are partly absorbed into the normal (83% of one of 10 days was kept in a test). Check that conclusions hold with other windows (e.g. 20 and 46 days).
+* **The weekly routine is removed too.** In the 2025 sample NOₓ is about 17% lower on weekends, which can link two pollutants that share traffic as a source. Use `remove_week=False` to keep it.
 * **Precipitation and solar radiation give weak anomalies,** because most hours are zero.
 * **The edges of the record are less reliable,** because their normal comes from one side only.
 
@@ -214,6 +218,28 @@ An anomaly is how far a measurement is from normal for its hour and time of year
 * **The baselines of SO₂, CO, and NO jump on August 12-13, 2025.** SO₂ and NO drop by about half and CO triples within a day of each other, which suggests that the instruments were serviced. CO jumps again on September 10 and December 14. Do not read these changes as changes in the air.
 * **PM₂.₅ is missing more often in the evening and when the air is cleaner,** so its mean is too high. `balanced_mean` corrects only part of this.
 * **Units are not confirmed.** The [rsinaica](https://github.com/diegovalle/rsinaica) package labels SINAICA data as ppm (gases), µg/m³ (PM), °C, %, mmHg (pressure), mm (precipitation), m/s, and W/m². The precipitation of 2025 adds up to only 18.4, too low for Monterrey in mm, so it may be in inches.
+
+## How the statistics were checked
+
+Every method was tested against an alternative, with cases where the answer is known: hidden values, planted events, simulated data, or the wind of another year (where the direction cannot matter). The alternative was only used if it was better.
+
+| Method | Problem | What it does now | Test (before → now) |
+|---|---|---|---|
+| Bootstrap | Blocks of 14 days are too short for pollution that lasts for weeks | Length chosen from the data (Politis and White) | 95% intervals that were right: 74% → 92% |
+| Pollution rose | The wind and the pollution both change with the hour | Compares the directions at the same hours and season | False sectors with the wrong wind: 209 → 4 of 448 |
+| Travel | Memory left in ozone, and related tests | 3 hours of memory, Benjamini-Yekutieli | Pairs that travel with the wrong wind: 0 of 168 |
+| Regional and local | The error did not include the changes of the sensors | Uses the largest of two errors, between days and between years | |
+| Level jumps | A station alone confuses them with the weather | Compares the daily median with the other stations | Sensors reading double: 11 → 35 of 36 found |
+| Anomalies | An episode counts as part of its own normal | Leaves out the days next to it, and removes the weekly routine | Part of a 5-day episode that is kept: 87% → 98% |
+| Stagnation | Short and long events are different | Adds up the change of each hour | Error after 12 hours: up to 39% → 12% |
+| Ox and stagnation intervals | One interval per hour, so some are wrong by chance | A band for the whole curve | |
+| Balanced mean | Sensors that fail more in clean air | `City.balanced_mean` uses the other stations | Error: 5 to 10% → 1 to 4% |
+| Gaps | A straight line misses the curve of the day | `City.fill_gaps` uses the other stations | Error of ozone in 3 hours: 0.41 → 0.27 |
+| Weather model | The mean of the leftovers was not 0, and it hides slow changes | Corrected mean, and `slow_changes=True` | Part of a 60-day change that is seen: 43-77% → 61-82% |
+| Time lags | Another driver can explain the lag | Without Other Drivers, and an interval for the lag | |
+| PMF | Two mixes of sources can fit equally well | Rotation range | |
+| Events | Some are only noise | By Chance | |
+| Correlations | They do not see curves | Any Shape | |
 
 ## Background
 The Monterrey metropolitan area sits in a basin ringed by the Sierra Madre Oriental, a setting that traps pollutants under thermal inversions and gives its air quality a strong dependence on terrain and wind. This project began as a way to apply data science and machine learning to environmental monitoring in my hometown, turning a large, messy public dataset into reliable, interpretable insights about local air quality.

@@ -94,6 +94,8 @@ class StationTest(unittest.TestCase):
             self.assertEqual(tier_2[key].shape, tier_1[key].shape)
         np.testing.assert_allclose(tier_2['Correlations'], tier_1['Correlations'])
         for key, table in tier_2.items():
+            if key == 'Any Shape':  # a can explain b more than b explains a
+                continue
             np.testing.assert_array_equal(table, table.T, err_msg=key)
         self.assertTrue((tier_2['CI Lower'] <= tier_2['Correlations']).all(axis=None))
         self.assertTrue((tier_2['CI Upper'] >= tier_2['Correlations']).all(axis=None))
@@ -113,11 +115,14 @@ class StationTest(unittest.TestCase):
     def test_anomalies_match_calculation_by_hand(self):
         df = self.station.df
         result = self.station.anomalies('ozono')['ozono']
+        weekly = result.groupby([df['datetime'].dt.dayofweek, df['datetime'].dt.hour]).mean()
+        np.testing.assert_allclose(weekly, 0, atol=1e-12)
         self.assertTrue(result.index.equals(df.index))
         when = pd.Timestamp('2025-07-15 15:00')
-        days = [when + pd.Timedelta(days=d) for d in range(-15, 16) if d != 0]
+        days = [when + pd.Timedelta(days=d) for d in range(-15, 16) if abs(d) > 3]
         values = df.set_index('datetime')['ozono']
         expected = values[when] - values[days].mean()
+        result = self.station.anomalies('ozono', remove_week=False)['ozono']
         self.assertAlmostEqual(result[df['datetime'] == when].item(), expected)
 
     def test_anomalies_need_enough_days(self):
@@ -126,7 +131,7 @@ class StationTest(unittest.TestCase):
         station.df.loc[station.df['date'].astype(str) < '2025-01-11', 'ozono'] = 1.0
         # Ten days of data leave only nine others to compare each one with
         self.assertTrue(station.anomalies('ozono', min_days=10)['ozono'].isna().all())
-        self.assertEqual(station.anomalies('ozono', min_days=9)['ozono'].notna().sum(), 240)
+        self.assertEqual(station.anomalies('ozono', min_days=9, leave_days=0)['ozono'].notna().sum(), 240)
 
     def test_anomalies_reject_bad_arguments(self):
         for bad in ({'columns': 'direccion_viento'}, {'window_days': 31}, {'min_days': 0}):
@@ -181,6 +186,48 @@ class StationTest(unittest.TestCase):
         result = self.station.pollution_rose('ozono', n_boot=20, direction=direction)
         self.assertTrue(np.isnan(result['Rose']['Mean'].loc[270.0, 'ozono']))
         self.assertFalse(result['Rose']['Significance Mask'].loc[270.0, 'ozono'])
+
+    def test_pollution_rose_removes_the_effect_of_the_hour(self):
+        # The wind comes from the East at day and from the West at night, and ozone only depends on
+        # the hour. The direction does not matter, but the mean of each sector is different
+        rng = np.random.default_rng(0)
+        hour = self.station.df['datetime'].dt.hour
+        day = hour.between(8, 19) ^ (rng.random(len(hour)) < 0.2)
+        direction = pd.Series(np.where(day, 90.0, 270.0), index=hour.index)
+        data = pd.DataFrame({'ozono': hour.between(8, 19) * 1.0 + rng.normal(scale=0.1, size=len(hour))})
+        rose = self.station.pollution_rose('ozono', n_boot=100, data=data, direction=direction)['Rose']
+        self.assertGreater(rose['Mean'].loc[90.0, 'ozono'] - rose['Mean'].loc[270.0, 'ozono'], 0.5)
+        self.assertAlmostEqual(rose['Difference'].loc[90.0, 'ozono'], 0, delta=0.01)
+        self.assertFalse(rose['Significance Mask'].any(axis=None))
+
+    def test_pollution_rose_with_only_some_wind_speeds(self):
+        speed = self.station.df['velocidad_viento']
+        hours = self.station.pollution_rose('ozono', n_boot=5, speed=(0, 2))['Hours']['ozono'].sum()
+        usable = self.station.df[['ozono', 'direccion_viento']].notna().all(axis=1)
+        self.assertEqual(hours, (usable & speed.between(0, 2)).sum())
+
+    def test_block_length_grows_with_the_memory(self):
+        rng = np.random.default_rng(0)
+        noise = rng.normal(size=2000)
+        memory = pd.Series(noise).ewm(alpha=0.05).mean().to_numpy()
+        self.assertLess(Station._block_length(noise), 15)
+        self.assertGreater(Station._block_length(memory), 25)
+
+    def test_band_contains_the_whole_curve(self):
+        replicates = np.random.default_rng(0).normal(size=(20000, 24))
+        width = Station._band_width(replicates, 1.96, 0.05)
+        self.assertAlmostEqual((np.abs(replicates) < width).all(axis=1).mean(), 0.95, delta=0.01)
+
+    def test_any_shape_sees_a_curve(self):
+        x = pd.Series(np.random.default_rng(0).uniform(-1, 1, 5000))
+        self.assertLess(abs(x.corr(x ** 2, method='spearman')), 0.05)
+        self.assertGreater(Station._any_shape(x, x ** 2), 0.95)
+        self.assertLess(Station._any_shape(x, x.sample(frac=1, random_state=1)), 0.1)
+
+    def test_runs_above_join_short_gaps(self):
+        values = np.array([0, 2, 2, 0, 3, 0, 0, 0, 2, 2, np.nan, 5, 0, 2.0])
+        first, last, peak = Station._runs_above(values, 1, 1, 3)
+        self.assertEqual((first.tolist(), last.tolist(), peak.tolist()), ([1, 8], [4, 13], [3, 5]))
 
     def test_pollution_rose_rejects_bad_arguments(self):
         direction = self.station.df['direccion_viento']
@@ -438,6 +485,14 @@ class StationTest(unittest.TestCase):
         self.assertLess(scores.loc['dioxido_azufre', 'Score'], 0.02)
         np.testing.assert_allclose(result['Leftover'], df[list(ratio.to_frame()) + ['dioxido_azufre']] - result['Expected'])
 
+    def test_slow_changes_need_several_years(self):
+        with self.assertRaisesRegex(ValueError, 'at least 3 years'):
+            self.station.weather_model('ozono', slow_changes=True)
+
+    def test_expected_pollution_has_the_same_mean(self):
+        model = self.station.weather_model('ozono')
+        self.assertAlmostEqual(model['Leftover']['ozono'].mean() / self.station.df['ozono'].mean(), 0, delta=0.02)
+
     def test_weather_model_ignores_baseline_jumps(self):
         station = make_station(SAMPLE)
         df = station.df
@@ -569,7 +624,8 @@ class StationTest(unittest.TestCase):
         self.assertTrue((hours.loc[hours['type'] == 'fine', 'fine_fraction'] > 0.5).all())
         self.assertTrue((hours.loc[hours['type'] == 'coarse', 'fine_fraction'] <= 0.25).all())
         self.assertFalse(df[['is_particle_conflict', 'is_spike', 'is_stuck']].any(axis=None))
-        np.testing.assert_allclose(result['Summary'].sum(), 100)
+        np.testing.assert_allclose(result['Summary'][['All Hours', 'Most Polluted']].sum(), 100)
+        self.assertTrue(result['Summary']['Sure'].dropna().between(0, 100).all())
 
     def test_event_catalog_finds_planted_events(self):
         rng = np.random.default_rng(0)

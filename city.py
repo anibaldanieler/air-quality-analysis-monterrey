@@ -68,6 +68,7 @@ class City:
         self._tables = {}  # columns already put side by side, since every check uses them
 
         # 3. Check the flags of the stations
+        self.found_jumps = {}  # jumps that are only visible with the other stations
         self.decisions = pd.DataFrame(columns=self.CHECK_COLUMNS)
         self._station_facts()
         self._level_check()
@@ -403,6 +404,11 @@ class City:
     # This method checks each baseline jump with the change of the other stations in the same days
     #   - If the others changed at least half as much in the same direction, it was the city
     #   - If the others did not change and the jump stays after subtracting them, it was the sensor
+    # It also looks for the jumps that a station cannot see alone, in the difference between its
+    # daily median and the others. In a test where a sensor started to read double, it found 35 of
+    # 36 (11 with the baseline of the station alone), and it has less false ones
+    #   - If the low values of the day changed too, it was the sensor, since it multiplies all the hours
+    #   - If only the high ones changed, it can be a new source, so it is not sure
     # Nothing is blanked, since the values are good except for their level. The weather model
     # already learns the level of each period, and the jumps of the city are not given to it
     # Important to note that a new source next to the station can look like a jump of the sensor
@@ -412,6 +418,9 @@ class City:
         SEVERITY = 4       # times the normal day-to-day change, same as Station
         CITY_PART = 0.5    # part of the change that the others need to have
         SENSOR_PART = 0.25
+        LONG_WINDOW = 30   # days compared on each side with the others
+        CLEAR = 2.5        # times the normal day-to-day change of the difference with the others
+        MIN_CHANGE = np.log(1.25)  # smaller jumps are not important
 
         # This helper gets the change between both sides and its severity
         def jump(values):
@@ -433,6 +442,7 @@ class City:
             baseline = np.log(baseline + 0.1 * values.median())
             difference = self._against_others(baseline)
 
+            checked = {number: [] for number in self.stations}
             for number, station in self.stations.items():
                 jumps = station.baseline_jumps
                 for date in pd.to_datetime(jumps.loc[jumps['variable'] == column, 'date']):
@@ -441,6 +451,7 @@ class City:
 
                     # 2. Compare the change of the station with the typical change of the others
                     own, _ = jump(around[number])
+                    checked[number].append(date)
                     others = pd.Series({other: jump(around[other])[0] for other in around if other != number}).dropna()
                     _, severity = jump(difference[number].reindex(days_around))
                     part = others.median() / own if own != 0 and len(others) > 0 else np.nan
@@ -454,6 +465,44 @@ class City:
                         decision = 'not sure'
                     rows.append([number, 'baseline', column, date, date, decision, 'none',
                                  f'changed {np.exp(own):.2f} times, the others {np.exp(others.median()):.2f}'])
+
+            # 3. Look for the jumps in the difference with the others
+            middle = days.median().where(days.count() >= 12)
+            middle = self._against_others(np.log(middle + 0.1 * values.median()))
+            for number in self.stations:
+                x = middle[number].to_numpy()
+                severity, size = np.zeros(len(x)), np.zeros(len(x))
+                if np.sum(~np.isnan(x)) >= LONG_WINDOW:
+                    windows = np.lib.stride_tricks.sliding_window_view(x, 2 * LONG_WINDOW)
+                    before, after = windows[:, :LONG_WINDOW], windows[:, LONG_WINDOW:]
+                    enough = np.minimum((~np.isnan(before)).sum(axis=1), (~np.isnan(after)).sum(axis=1)) >= LONG_WINDOW / 2
+                    with warnings.catch_warnings():
+                        warnings.simplefilter('ignore')  # windows without data
+                        a, b = np.nanmedian(before, axis=1), np.nanmedian(after, axis=1)
+                        normal = 1.4826 * np.nanmedian(
+                            np.abs(np.hstack([before - a[:, None], after - b[:, None]])), axis=1)
+                    change = np.where(enough & (normal > 0), b - a, 0)
+                    size[LONG_WINDOW:LONG_WINDOW + len(a)] = change
+                    severity[LONG_WINDOW:LONG_WINDOW + len(a)] = np.abs(change) / np.where(normal > 0, normal, 1)
+                severity[np.abs(size) < MIN_CHANGE] = 0
+                while severity.max() > CLEAR:
+                    day = severity.argmax()
+                    date = middle.index[day]
+                    strength, severity[max(day - LONG_WINDOW, 0):day + LONG_WINDOW] = severity[day], 0
+                    if any(abs(date - other) <= pd.Timedelta(days=LONG_WINDOW / 2) for other in checked[number]):
+                        continue
+                    low = difference[number].iloc[max(day - LONG_WINDOW, 0):day + LONG_WINDOW]
+                    low = low[low.index >= date].median() - low[low.index < date].median()
+                    decision = 'confirmed' if low / size[day] >= CITY_PART else 'not sure'
+                    rows.append([number, 'baseline', column, date, date, decision, 'none',
+                                 f'changed {np.exp(size[day]):.2f} times compared with the others'])
+                    own = days.median()[number]
+                    self.found_jumps.setdefault(number, []).append({
+                        'date': date.date(), 'variable': column,  # same type as in Station
+                        'before': own[own.index < date].tail(LONG_WINDOW).median(),
+                        'after': own[own.index >= date].head(LONG_WINDOW).median(),
+                        'ratio': np.exp(size[day]), 'severity': strength,
+                    })
         self._decide(rows)
 
 
@@ -702,11 +751,112 @@ class City:
         pairs = set(zip(rejected['variable'], rejected['start']))
         jumps = station.baseline_jumps
         keep = [pair not in pairs for pair in zip(jumps['variable'], pd.to_datetime(jumps['date']))]
-        station.baseline_jumps = jumps[np.array(keep, dtype=bool)].reset_index(drop=True)
+        jumps = jumps[np.array(keep, dtype=bool)].reset_index(drop=True)
+
+        # 5. Add the jumps that were only visible with the other stations
+        found = pd.DataFrame(self.found_jumps.get(number, []), columns=jumps.columns)
+        if len(found) > 0:
+            jumps = found if jumps.empty else pd.concat([jumps, found], ignore_index=True)
+            jumps = jumps.sort_values(['date', 'variable'], ignore_index=True)
+        station.baseline_jumps = jumps
         return station
 
 
     # ————————————————————————————— ANALYSIS METHODS ———————————————————————————————————————————————
+
+    # This method fills the gaps of each clean station with what the others measured in those hours: the
+    # median of the others, moved to the level of the station before and after the gap. In a test
+    # with hidden values, the error in gaps of 3 hours was around a third smaller than with a
+    # straight line for ozone, and half for temperature. NO and NOx improve less, they are local
+    # Gaps of up to 2 hours use the average with the straight line, which was the best there
+    # It returns the filled data and which values were filled, for each station
+    #
+    # Pitfalls:
+    #   - Filled values are estimates, do not count them as measurements in significance tests
+    #   - They look like the others, so do not use them to compare the stations
+    #   - Precipitation and wind direction are left out
+    def fill_gaps(self, columns=None, max_hours=24):
+        SHORT = 2  # hours
+
+        first = next(iter(self.clean.values()))
+        allowed = [c for c in first.LINEAR_METEOROLOGICAL_COLUMNS + first.POLLUTANT_COLUMNS
+                   if c not in ('precipitacion_pluvial', 'velocidad_viento')]
+        columns = allowed if columns is None else first.validate_lower(columns)
+        not_allowed = [c for c in columns if c not in allowed]
+        if not_allowed:
+            raise ValueError(f"Gaps cannot be filled for: {not_allowed}")
+
+        data = {number: pd.DataFrame(index=self.datetime, columns=columns, dtype=float) for number in self.clean}
+        filled = {number: pd.DataFrame(False, index=self.datetime, columns=columns) for number in self.clean}
+        for column in columns:
+            values = self.table(column, clean=True)
+            difference = self._against_others(values.where(values.notna()))
+            for number in values:
+                own = values[number]
+                others = values.drop(columns=number)
+                others = others.median(axis=1).where(others.notna().sum(axis=1) >= self.MIN_NEIGHBORS)
+
+                # 1. Find the gaps that are short enough
+                missing = own.isna()
+                hours = missing.groupby((missing != missing.shift()).cumsum()).transform('size')
+
+                # 2. Move the others to the level of the station, and use the line in very short gaps
+                estimate = others + difference[number].interpolate(limit_area='inside')
+                line = own.interpolate(limit_area='inside')
+                estimate = estimate.where(hours > SHORT, (estimate + line) / 2).clip(lower=0 if own.min() >= 0 else None)
+                found = missing & (hours <= max_hours) & estimate.notna()
+                data[number][column] = own.where(~found, estimate)
+                filled[number][column] = found
+        return {number: {'Data': data[number], 'Filled': filled[number]} for number in self.clean}
+
+
+    # This method calculates means that are not biased by when the data is missing, like
+    # balanced_mean of Station, but it also corrects the sensors that fail more when the air is
+    # clean or dirty. The other stations were measuring in those hours, so they tell how it was
+    #   1. What is expected in each hour: the median of the others, times how much more or less the
+    #      station usually measures in the month around
+    #   2. The hours without data use what was expected, plus the usual error at that hour of the day
+    # In a test where the sensors failed more with clean air, the error of the mean was 1 to 4%, and 5
+    # to 10% with the one of Station
+    # It returns the mean of what was measured, the balanced mean, and the part that was measured
+    #
+    # Pitfalls:
+    #   - If all the stations fail together there is nothing to compare with, those hours are left out
+    #   - If a station is different from its usual level exactly when it fails, it cannot know
+    def balanced_mean(self, columns=Station.POLLUTANT_COLUMNS, groupby=None):
+        MIN_COVERAGE = 0.75  # part of the time that needs a value or an estimate
+
+        first = next(iter(self.clean.values()))
+        columns = first.validate_lower(columns)
+        not_allowed = [c for c in columns if c not in first.POLLUTANT_COLUMNS]
+        if not_allowed:
+            raise ValueError(f"It only works with pollutants, not with: {not_allowed}")
+        keys = {'year': self.datetime.year, 'month': self.datetime.month, 'time': self.datetime.hour}
+        if groupby is not None and groupby not in keys:
+            raise ValueError(f"groupby must be one of {list(keys)}")
+        group = keys[groupby] if groupby is not None else np.full(len(self.datetime), 'all')
+
+        result = {name: {} for name in ['Mean', 'Balanced Mean', 'Measured']}
+        for column in columns:
+            values = self.table(column, clean=True)
+            complete = pd.DataFrame(index=values.index, columns=values.columns, dtype=float)
+            for number in values:
+                own = values[number]
+                others = values.drop(columns=number)
+                others = others.median(axis=1).where(others.notna().sum(axis=1) >= self.MIN_NEIGHBORS)
+                usual = (own / others.where(others > 0)).rolling(30 * 24, center=True, min_periods=5 * 24).median()
+                usual = usual.interpolate(limit_direction='both')
+                expected = others * usual
+                error = (own - expected).groupby([self.datetime.to_period('M'), self.datetime.hour]).transform('mean')
+                estimate = (expected + error.fillna((own - expected).mean())).clip(lower=0)
+                complete[number] = own.where(own.notna(), estimate)
+            groups = values.groupby(group)
+            result['Mean'][column] = groups.mean()
+            result['Measured'][column] = groups.count().div(groups.size(), axis=0)
+            coverage = complete.groupby(group).count().div(groups.size(), axis=0)
+            result['Balanced Mean'][column] = complete.groupby(group).mean().where(coverage >= MIN_COVERAGE)
+        return {name: pd.concat(tables, axis=1) for name, tables in result.items()}
+
 
     # This method separates the pollution of each hour in two parts:
     #   - Regional: what all the stations have at the same time. It comes from the whole city, or
@@ -728,6 +878,9 @@ class City:
     #   - Shared Variation: how much of the ups and downs of each station (R squared) also happen in
     #     the median of the others. It is done with the values, and after removing the daily and
     #     seasonal cycles. It does not depend on the level of the sensors
+    #   - The confidence intervals and p-values use the largest of two errors: the one of the days
+    #     sampled (bootstrap), and how much it changes between years. The second one includes the
+    #     changes in the level of the sensors, which the first one cannot see
     #   - Without One: mean regional part if each station is left out. It should not change much
     #   - Profile: both parts by hour of the day, or by any other groupby
     #   - Regional and Local: both parts in every hour. Local can be passed as data to the analyses
@@ -744,9 +897,10 @@ class City:
     #   - The regional part is always near the lower stations, so the local part is almost always
     #     positive. Use Difference to compare the stations, not if Local is above 0
     def regional_local(self, pollutants=Station.POLLUTANT_COLUMNS, groupby='time', alpha=0.05,
-                       block_days=14, n_boot=1000, seed=0):
+                       block_days=None, n_boot=1000, seed=0):
         REGIONAL = 0.25      # percentile of the stations used as the regional part
         MIN_STATIONS = 5     # stations with data needed in an hour
+        MIN_YEAR = 90 * 24   # hours with data to use a year alone
         DESTROYED = ['ozono']  # pollutants that are lower near their sources
 
         # 1. Validate/lowercase the arguments
@@ -756,19 +910,25 @@ class City:
         numbers = list(self.clean)
         min_stations = min(MIN_STATIONS, len(numbers))
 
-        # 2. Draw the same days for all the stations. They share the weather, so they are not
-        #    independent, and drawing each one alone would give a wrong error to their differences
         n_days = len(self.datetime) // 24
-        day_counts = np.vstack([np.ones(n_days), Station._draw_blocks(n_days, block_days, n_boot, seed)])
-        t_critical = sp.stats.t.ppf(1 - alpha / 2, int(np.ceil(n_days / block_days)) - 1)
+        year = self.datetime.year
 
-        # This helper gets the mean of each column in the data (first row) and in every replicate
-        def means(table):
+        # 2. This helper gets the mean of each column in the data (first row) and in every replicate. It
+        #    draws the same days for all the stations. They share the weather, so they are not
+        #    independent, and drawing each one alone would give a wrong error to their differences
+        def means(table, day_counts):
             valid = table.notna().to_numpy()
             sums = np.where(valid, table.to_numpy(), 0).reshape(n_days, 24, -1).sum(axis=1)
             hours = valid.reshape(n_days, 24, -1).sum(axis=1)
             with np.errstate(invalid='ignore', divide='ignore'):
                 return (day_counts @ sums) / (day_counts @ hours)
+
+        # This helper gets the error between years (NaN with less than 3) and the years used
+        def year_error(table):
+            by_year = table.groupby(year).mean()[table.groupby(year).count().min(axis=1) >= MIN_YEAR]
+            if len(by_year) < 3:
+                return np.full(table.shape[1], np.nan), np.inf
+            return (by_year.std() / np.sqrt(len(by_year))).to_numpy(), len(by_year)
 
         calendar = pd.DataFrame({'datetime': self.datetime}, index=self.datetime)
         calendar['time'], calendar['month'] = self.datetime.time, self.datetime.month
@@ -799,8 +959,13 @@ class City:
 
             # 4. Get the means and their confidence intervals
             both = pd.concat([regional.rename('regional'), local], axis=1)
-            replicates = means(both)
-            margin = t_critical * replicates[1:].std(axis=0, ddof=1)
+            by_day = (both - both.mean()).to_numpy().reshape(n_days, 24, -1)
+            by_day = np.nansum(by_day, axis=1)[:, 1:]
+            day_counts, t_critical, t_df, _ = first._replicates(by_day, block_days, n_boot, seed, alpha)
+            replicates = means(both, np.vstack([np.ones(n_days), day_counts]))
+            between, n_years = year_error(both)
+            margin = np.fmax(t_critical * replicates[1:].std(axis=0, ddof=1),
+                             sp.stats.t.ppf(1 - alpha / 2, max(min(n_years, 1e6) - 1, 1)) * between)
             for k, name in enumerate(both.columns):
                 levels.append([pollutant, name, replicates[0, k], replicates[0, k] - margin[k], replicates[0, k] + margin[k]])
             share[pollutant] = [100 * (1 - local[number].mean() / values[number].mean()) for number in numbers]
@@ -808,8 +973,10 @@ class City:
             # 5. Compare each station with the average of all of them
             above = replicates[:, 1:] - replicates[:, 1:].mean(axis=1, keepdims=True)
             difference[pollutant] = above[0]
-            t_values = np.abs(above[0]) / above[1:].std(axis=0, ddof=1)
-            p_values[pollutant] = 2 * sp.stats.t.sf(t_values, int(np.ceil(n_days / block_days)) - 1)
+            p_days = 2 * sp.stats.t.sf(np.abs(above[0]) / above[1:].std(axis=0, ddof=1), t_df)
+            between, n_years = year_error(local.sub(local.mean(axis=1), axis=0))
+            p_years = 2 * sp.stats.t.sf(np.abs(above[0]) / between, max(min(n_years, 1e6) - 1, 1))
+            p_values[pollutant] = np.fmax(p_days, p_years)
             by_year[pollutant] = local.groupby(self.datetime.year).mean()
 
             # 6. Get how much of the variation is shared with the median of the others
@@ -826,12 +993,12 @@ class City:
             }
             profiles[pollutant] = both.groupby([calendar[column] for column in groupby]).mean()
 
-        # 8. Correct the p-values for the number of comparisons (Benjamini-Hochberg), like in the
-        #    correlations
+        # 8. Correct the p-values for the number of comparisons (Benjamini-Yekutieli), like in the
+        #    correlations. It is valid even if the tests are related, and these share stations
         p_values = pd.DataFrame(p_values, index=difference.index).reindex(columns=pollutants)
         tested = p_values.notna().to_numpy()
         adjusted = np.full(p_values.shape, np.nan)
-        adjusted[tested] = sp.stats.false_discovery_control(p_values.to_numpy()[tested])
+        adjusted[tested] = sp.stats.false_discovery_control(p_values.to_numpy()[tested], method='by')
 
         # 9. Put the local part in the same rows as the df of each station
         local_hours = {
@@ -865,16 +1032,23 @@ class City:
 
 
     # This helper leaves only the unexpected changes of a pollutant in a station. It starts from the
-    # anomalies, removes the memory (what the previous hour already told), and then what the
+    # anomalies, removes the memory (what the 3 previous hours already told), and then what the
     # weather of the same station explains in the same hour and the one before. The result is the
     # position of each change among those of the same hour of the day (-0.5 to 0.5)
     def _unexpected_changes(self, anomalies, pollutant, weather):
         MIN_HOURS = 30 * 24  # a variable with less data is not used
+        MEMORY = 3           # hours
 
         def changes(column):
             values = anomalies[column].reindex(self.datetime)
             values = (values - values.mean()) / values.std()
-            return values - values.autocorr(1) * values.shift(1)
+            # One hour was not enough for ozone: half of its flip was memory that was left
+            before = pd.concat([values.shift(lag) for lag in range(1, MEMORY + 1)], axis=1).assign(constant=1.0)
+            usable = before.notna().all(axis=1) & values.notna()
+            if usable.sum() < MIN_HOURS:
+                return pd.Series(np.nan, index=self.datetime)
+            weights = np.linalg.lstsq(before[usable], values[usable], rcond=None)[0]
+            return (values - before.to_numpy() @ weights).where(usable)
 
         result = changes(pollutant)
         weather = [column for column in weather if anomalies[column].notna().sum() >= MIN_HOURS]
@@ -940,7 +1114,7 @@ class City:
     #   - Not finding it does not mean that nothing travels, some pairs have few hours with one of
     #     the winds
     def travel(self, pollutants=Station.POLLUTANT_COLUMNS, remove_weather=True, alpha=0.05,
-               block_days=14, n_boot=500, seed=0):
+               block_days=None, n_boot=500, seed=0):
         WEATHER = ['temperatura', 'humedad_relativa', 'radiacion_solar', 'velocidad_viento']
         LAGS = [-3, -2, -1, 1, 2, 3]  # hours
         WIDTH = 45          # degrees, how far the wind can be from the line between the stations
@@ -952,12 +1126,10 @@ class City:
         pollutants = next(iter(self.clean.values())).validate_lower(pollutants)
         weather = WEATHER if remove_weather else []
 
-        # 2. Draw the same days for all the stations, and get what each pair needs
+        # 2. Get what each pair needs
+        first_station = next(iter(self.clean.values()))
         n_days = len(self.datetime) // 24
         observed = np.ones((1, n_days))
-        day_counts = np.vstack([observed, Station._draw_blocks(n_days, block_days, n_boot, seed)])
-        t_df = int(np.ceil(n_days / block_days)) - 1
-        t_critical = sp.stats.t.ppf(1 - alpha / 2, t_df)
         groups = self.datetime.hour.to_numpy() * 4 + self.datetime.month.to_numpy() % 12 // 3
 
         # 3. Get the weights of each pair for both winds. In each hour of the day and season, the
@@ -994,6 +1166,14 @@ class City:
                 rows.append(row)
                 if hours < MIN_HOURS or np.isnan(changes[a]).all() or np.isnan(changes[b]).all():
                     continue
+                # How much each day pushes the flip, to choose the length of the blocks
+                push = np.zeros(n_days)
+                for x, y, weight in ((changes[a], changes[b], toward), (changes[b], changes[a], back)):
+                    for lag in LAGS:
+                        product = np.nan_to_num(pd.Series(x).shift(lag).to_numpy() * y * weight)
+                        push += np.sign(lag) * product.reshape(-1, 24).sum(axis=1)
+                day_counts, t_critical, t_df, _ = first_station._replicates(push, block_days, n_boot, seed, alpha)
+                day_counts = np.vstack([observed, day_counts])
                 with_wind, lags_toward = self._who_is_first(changes[a], changes[b], toward, LAGS, day_counts)
                 against, lags_back = self._who_is_first(changes[b], changes[a], back, LAGS, day_counts)
                 flip = with_wind + against
@@ -1015,13 +1195,15 @@ class City:
             if by_lag:
                 lags[pollutant] = np.mean(by_lag, axis=0)
 
-        # 6. Correct the p-values for the number of comparisons (Benjamini-Hochberg)
+        # 6. Correct the p-values for the number of comparisons (Benjamini-Yekutieli). The pairs share
+        #    stations, so their tests are related
         columns = ['pollutant', 'A', 'B', 'km', 'hours', 'A to B', 'B to A', 'flip', 'CI Lower', 'CI Upper', 'p-value']
         table = pd.DataFrame(rows, columns=columns)
         tested = table['p-value'].notna()
         table['Adjusted p-value'] = np.nan
         if tested.any():
-            table.loc[tested, 'Adjusted p-value'] = sp.stats.false_discovery_control(table.loc[tested, 'p-value'])
+            table.loc[tested, 'Adjusted p-value'] = sp.stats.false_discovery_control(
+                table.loc[tested, 'p-value'], method='by')
         table['travels'] = (table['Adjusted p-value'] < alpha) & (table['flip'] > 0)
 
         # 7. Summarize each pollutant

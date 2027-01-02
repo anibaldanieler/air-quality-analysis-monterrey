@@ -185,6 +185,48 @@ class CityTest(unittest.TestCase):
         self.assertEqual(summary.loc['ozono', 'travels'], 0)
         self.assertLess(abs(summary.loc['ozono', 'mean flip']), 0.05)
 
+    def test_finds_a_level_jump_that_one_station_cannot_see(self):
+        stations = copy.deepcopy(list(self.city.stations.values()))
+        date = pd.Timestamp('2025-04-10')
+        for station in stations:
+            station.baseline_jumps = station.baseline_jumps.iloc[:1]  # also has a jump of its own
+        later = stations[1].df['datetime'] >= date
+        stations[1].df.loc[later, 'particulas_PM10'] *= 2
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            city = City(stations)
+        jumps = city.clean[2].baseline_jumps
+        near = (pd.to_datetime(jumps['date']) - date).abs() <= pd.Timedelta(days=3)
+        found = jumps[near & (jumps['variable'] == 'particulas_PM10')]
+        self.assertEqual(len(found), 1)
+        self.assertAlmostEqual(found['ratio'].item(), 2, delta=0.2)
+
+    def test_fill_gaps_uses_the_other_stations(self):
+        city = copy.copy(self.city)
+        city.clean = copy.deepcopy(self.city.clean)
+        city._tables = {}
+        truth = city.clean[2].df['ozono'].copy()
+        hidden = truth.index[truth.notna() & truth.index.isin(range(3000, 3006))]
+        city.clean[2].df.loc[hidden, 'ozono'] = np.nan
+        result = city.fill_gaps('ozono')[2]
+        self.assertTrue(result['Filled']['ozono'].iloc[hidden].all())
+        line = city.clean[2].df['ozono'].interpolate()
+        def error(values):
+            return np.abs(values.to_numpy()[hidden] - truth[hidden]).mean()
+        self.assertLess(error(result['Data']['ozono']), error(line))
+
+    def test_balanced_mean_when_the_sensor_fails_in_clean_air(self):
+        city = copy.copy(self.city)
+        city.clean = copy.deepcopy(self.city.clean)
+        city._tables = {}
+        values = city.clean[2].df['particulas_PM10']
+        truth = values.mean()
+        lost = (values < values.median()) & (np.random.default_rng(0).random(len(values)) < 0.6)
+        city.clean[2].df.loc[lost, 'particulas_PM10'] = np.nan
+        result = city.balanced_mean('particulas_PM10')
+        self.assertGreater(result['Mean']['particulas_PM10'].loc['all', 2], 1.1 * truth)
+        self.assertAlmostEqual(result['Balanced Mean']['particulas_PM10'].loc['all', 2] / truth, 1, delta=0.03)
+
     def test_few_stations(self):
         with self.assertRaisesRegex(ValueError, 'at least 4'):
             City([self.city.stations[number] for number in (1, 2, 3)])
